@@ -133,6 +133,7 @@ bool AppManager::on_pre_specialize(const char *process_name) {
     should_throttle_ = query_companion_config(process_name);
     if (!should_throttle_) {
         // unload module for unthrottled processes
+        LOGD("process %s not configured for throttling, unloading", process_name);
         api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
         return false;
     }

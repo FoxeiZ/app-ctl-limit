@@ -27,11 +27,21 @@ public:
             return;
         }
 
+        // drop system uids (< 10000) to protect system services and avoid bootloops
+        if (args->uid < 10000) {
+            LOGD("skipping system process with uid %d", args->uid);
+            api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+
         const char *process = env->GetStringUTFChars(args->nice_name, nullptr);
-        if (process) {
+        if (process && process[0] != '\0') {
             throttler::AppManager::instance().on_pre_specialize(process);
             env->ReleaseStringUTFChars(args->nice_name, process);
         } else {
+            if (process) {
+                env->ReleaseStringUTFChars(args->nice_name, process);
+            }
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
         }
     }

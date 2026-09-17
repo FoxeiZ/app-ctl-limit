@@ -34,15 +34,15 @@
     "com.YoStarEN.AzurLane": {
       "fps_limit": {
         "enabled": true,
-        "target_fps": 45
+        "target_fps": 15
       },
       "affinity": {
         "enabled": true,
-        "cores": "0-3"
+        "cores": "0-7"
       },
       "cpu_quota": {
         "enabled": true,
-        "utilization_percent": 70,
+        "utilization_percent": 100,
         "period_us": 100000
       }
     }

@@ -237,12 +237,26 @@ def clean_cmd(args):
         shutil.rmtree(p)
 
 
+def validate_package_integrity(module_path: Path):
+    # ensure no test dumps or unapproved device binaries are packaged
+    allowed_so_names = {f"lib{MODULE_ID}.so", "libshadowhook_nothing.so"}
+    for root, _, fns in os.walk(module_path):
+        for fn in fns:
+            rel_p = str(Path(root, fn).relative_to(module_path)).replace('\\', '/')
+            if "test_dumps" in rel_p or fn.endswith(".dump"):
+                raise RuntimeError(f"forbidden test dump detected in module package: {rel_p}")
+            if fn.endswith(".so") and fn not in allowed_so_names:
+                raise RuntimeError(f"forbidden foreign shared library detected in module package: {rel_p}")
+
+
 def build_zip(args):
     build_type = BUILD_TYPE
     for abi in SUPPORTED_ABIS:
         build_all(
             abi=abi, plat=PLATFORM, build_type=build_type, force=args.force
         )
+    # build 32-bit shadowhook_nothing helper so 32-bit zygote can resolve it safely
+    build_target("shadowhook_nothing", "armeabi-v7a", plat=PLATFORM, build_type=build_type)
 
     module_path = OUTPUT_DIR / "module" / BUILD_DIR_NAME
     module_template = ROOT_DIR / 'template'
@@ -302,6 +316,7 @@ def build_zip(args):
         f.write('\n'.join(filter(lambda x:not (x.strip().startswith('#') or x.strip() == ''), content.split('\n'))) + '\n')
 
     shutil.copytree(NATIVE_OUTPUT_DIR, module_path, dirs_exist_ok=True)
+    validate_package_integrity(module_path)
 
     # build zip
     build_name = f'{MODULE_NAME}-{RELEASE_NAME}-{GIT_COMMIT_COUNT}-{GIT_COMMIT_HASH}-{build_type}'

@@ -96,6 +96,27 @@ ui_print "- Extracting zctl CLI binary"
 mkdir -p "$MODPATH/system/bin"
 extract "$ZIPFILE" "bin/arm64-v8a/zctl" "$MODPATH/system/bin" true
 
+ui_print "- Extracting ShadowHook helper library"
+mkdir -p "$MODPATH/system/lib64"
+if has_file_in_zip "lib/arm64-v8a/libshadowhook_nothing.so"; then
+  extract "$ZIPFILE" "lib/arm64-v8a/libshadowhook_nothing.so" "$MODPATH/system/lib64" true
+fi
+if [ "$HAS32BIT" = true ]; then
+  mkdir -p "$MODPATH/system/lib"
+  if has_file_in_zip "lib/armeabi-v7a/libshadowhook_nothing.so"; then
+    extract "$ZIPFILE" "lib/armeabi-v7a/libshadowhook_nothing.so" "$MODPATH/system/lib" true
+  fi
+fi
+
+ui_print "- Configuring public libraries for ShadowHook"
+mkdir -p "$MODPATH/system/etc"
+if [ -f "/system/etc/public.libraries.txt" ]; then
+  cp /system/etc/public.libraries.txt "$MODPATH/system/etc/public.libraries.txt"
+  if ! grep -q "libshadowhook_nothing.so" "$MODPATH/system/etc/public.libraries.txt"; then
+    echo "libshadowhook_nothing.so nopreload" >> "$MODPATH/system/etc/public.libraries.txt"
+  fi
+fi
+
 ui_print "- Checking configuration file"
 if [ -f "/data/adb/modules/zygisk_throttler/config.json" ]; then
   ui_print "- Preserving existing config.json"

@@ -74,3 +74,12 @@ add_executable(zctl
 )
 target_link_libraries(zctl PRIVATE cjson_static log)
 strip_and_move(zctl)
+
+# shadowhook nothing helper library for linker structure scanning
+add_library(shadowhook_nothing SHARED
+    thirdparty/shadowhook/shadowhook/src/main/cpp/nothing/sh_nothing.c
+)
+target_compile_options(shadowhook_nothing PRIVATE -Oz -fno-ident -fno-unwind-tables -fno-asynchronous-unwind-tables)
+target_link_options(shadowhook_nothing PRIVATE -Wl,-z,max-page-size=16384 -Wl,--strip-all -Wl,--as-needed -Wl,--hash-style=sysv -Wl,--build-id=none -Wl,-nostdlib -nostartfiles -nodefaultlibs)
+strip_and_move(shadowhook_nothing)
+

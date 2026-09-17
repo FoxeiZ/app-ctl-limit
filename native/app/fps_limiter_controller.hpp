@@ -3,6 +3,7 @@
 
 #include "../subsystem.hpp"
 #include <cstdint>
+#include <mutex>
 #include <time.h>
 
 namespace throttler {
@@ -23,10 +24,13 @@ public:
 private:
     FpsLimiterController() = default;
 
+    std::mutex mutex_;
     bool enabled_ = false;
     uint32_t target_fps_ = 60;
     uint64_t frame_interval_ns_ = 16666666;
-    uint64_t last_target_ns_ = 0;
+    uint64_t last_presentation_ns_ = 0;
+    uint64_t frame_count_ = 0;
+    uint64_t last_log_ns_ = 0;
 };
 
 } // namespace throttler
