@@ -5,11 +5,18 @@
 #include <string>
 #include <unordered_map>
 #include <cstring>
+#include <signal.h>
 
 namespace throttler {
 
+// real-time signal offset for live fps updates
+inline int get_fps_signal() {
+    return SIGRTMIN + 5;
+}
+
 constexpr uint32_t IPC_MAGIC = 0x5A594754; // zygt
 constexpr uint16_t IPC_VERSION = 1;
+
 
 enum IpcCommand : uint16_t {
     CMD_CHECK_APP = 1,

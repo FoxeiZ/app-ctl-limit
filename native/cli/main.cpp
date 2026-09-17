@@ -3,12 +3,15 @@
 #include "../config.hpp"
 
 #include <cstring>
+#include <cerrno>
+#include <signal.h>
 #include <dirent.h>
 #include <iomanip>
 #include <iostream>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+
 
 using namespace throttler;
 
@@ -143,10 +146,7 @@ static std::vector<int> find_running_pids(const std::string &pkg) {
   return pids;
 }
 
-static void apply_live_cgroup(const std::string &pkg, const AppConfig &cfg) {
-  if (!cfg.cpu_quota.enabled)
-    return;
-
+static void apply_live_updates(const std::string &pkg, const AppConfig &cfg) {
   std::vector<int> pids = find_running_pids(pkg);
   if (pids.empty()) {
     std::cout << "note: process " << pkg << " is not currently running\n";
@@ -156,10 +156,32 @@ static void apply_live_cgroup(const std::string &pkg, const AppConfig &cfg) {
   CgroupSubsystem cgroup;
   cgroup.init();
 
+  CpusetSubsystem cpuset;
+  cpuset.init();
+
   for (int pid : pids) {
-    if (cgroup.apply_to_process(pid, cfg)) {
-      std::cout << "live updated cgroup quota for PID " << pid << " (" << pkg
-                << ")\n";
+    if (cfg.cpu_quota.enabled) {
+      if (cgroup.apply_to_process(pid, cfg)) {
+        std::cout << "live updated cgroup quota for PID " << pid << " (" << pkg
+                  << ")\n";
+      }
+    }
+    if (cfg.affinity.enabled) {
+      if (cpuset.apply_to_process(pid, cfg)) {
+        std::cout << "live updated cpuset affinity for PID " << pid << " (" << pkg
+                  << ")\n";
+      }
+    }
+    // live update fps limiter via real-time signal
+    union sigval val;
+    val.sival_int = cfg.fps_limit.enabled ? static_cast<int>(cfg.fps_limit.target_fps) : 0;
+    int sig = get_fps_signal();
+    if (sigqueue(pid, sig, val) == 0) {
+      std::cout << "live updated FPS limit to "
+                << (cfg.fps_limit.enabled ? (std::to_string(cfg.fps_limit.target_fps) + " fps") : "disabled")
+                << " for PID " << pid << " (" << pkg << ")\n";
+    } else {
+      std::cerr << "warning: sigqueue failed for PID " << pid << ": " << strerror(errno) << "\n";
     }
   }
 }
@@ -224,7 +246,7 @@ static void cmd_set(int argc, char **argv) {
   mgr.set_app_config(cfg);
   if (mgr.save_to_file()) {
     std::cout << "successfully saved config for " << pkg << "\n";
-    apply_live_cgroup(pkg, cfg);
+    apply_live_updates(pkg, cfg);
   } else {
     std::cerr << "error: failed to write config file\n";
   }
@@ -236,6 +258,12 @@ static void cmd_remove(const std::string &pkg) {
   if (mgr.remove_app_config(pkg)) {
     if (mgr.save_to_file()) {
       std::cout << "successfully removed config for " << pkg << "\n";
+      std::vector<int> pids = find_running_pids(pkg);
+      for (int pid : pids) {
+        union sigval val;
+        val.sival_int = 0;
+        sigqueue(pid, get_fps_signal(), val);
+      }
     } else {
       std::cerr << "error: failed to save config file\n";
     }
@@ -243,6 +271,7 @@ static void cmd_remove(const std::string &pkg) {
     std::cout << "package '" << pkg << "' was not found in config\n";
   }
 }
+
 
 static void cmd_status() {
   CgroupSubsystem cgroup;
