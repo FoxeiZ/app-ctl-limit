@@ -1,0 +1,176 @@
+#include "companion_manager.hpp"
+
+#include <unistd.h>
+#include <sys/socket.h>
+#include <android/log.h>
+
+#define TAG "ZygiskThrottlerCompanion"
+#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+namespace throttler {
+
+CompanionManager &CompanionManager::instance() {
+    static CompanionManager mgr;
+    return mgr;
+}
+
+CompanionManager::CompanionManager() {
+    subsystems_.push_back(std::make_unique<CgroupSubsystem>());
+    subsystems_.push_back(std::make_unique<CpusetSubsystem>());
+}
+
+bool CompanionManager::init() {
+    if (initialized_) return true;
+
+    LOGI("initializing root companion manager");
+    ConfigManager::instance().load_from_file();
+
+    for (auto &sub : subsystems_) {
+        sub->init();
+    }
+
+    initialized_ = true;
+    return true;
+}
+
+static bool read_exact(int fd, void *buf, size_t len) {
+    uint8_t *p = static_cast<uint8_t *>(buf);
+    size_t total = 0;
+    while (total < len) {
+        ssize_t n = read(fd, p + total, len - total);
+        if (n <= 0) return false;
+        total += n;
+    }
+    return true;
+}
+
+static bool write_exact(int fd, const void *buf, size_t len) {
+    const uint8_t *p = static_cast<const uint8_t *>(buf);
+    size_t total = 0;
+    while (total < len) {
+        ssize_t n = write(fd, p + total, len - total);
+        if (n <= 0) return false;
+        total += n;
+    }
+    return true;
+}
+
+void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
+    if (hdr.payload_size != sizeof(IpcCheckAppReq)) {
+        LOGE("invalid payload size for CMD_CHECK_APP: %u", hdr.payload_size);
+        return;
+    }
+
+    IpcCheckAppReq req{};
+    if (!read_exact(fd, &req, sizeof(req))) {
+        LOGE("failed to read IpcCheckAppReq");
+        return;
+    }
+
+    req.package_name[sizeof(req.package_name) - 1] = '\0';
+    LOGD("check app request for package: %s", req.package_name);
+
+    // check config on disk
+    ConfigManager::instance().load_from_file();
+
+    auto app_cfg_opt = ConfigManager::instance().find_app_config(req.package_name);
+
+    IpcCheckAppResp resp{};
+    if (app_cfg_opt.has_value()) {
+        const auto &cfg = app_cfg_opt.value();
+        resp.should_throttle = (cfg.fps_limit.enabled || cfg.affinity.enabled || cfg.cpu_quota.enabled) ? 1 : 0;
+        resp.fps_enabled = cfg.fps_limit.enabled ? 1 : 0;
+        resp.target_fps = cfg.fps_limit.target_fps;
+
+        resp.affinity_enabled = cfg.affinity.enabled ? 1 : 0;
+        resp.affinity_mask = cfg.affinity.mask;
+        strncpy(resp.affinity_cores, cfg.affinity.cores_str, sizeof(resp.affinity_cores) - 1);
+
+        resp.cgroup_enabled = cfg.cpu_quota.enabled ? 1 : 0;
+        resp.period_us = cfg.cpu_quota.period_us;
+        resp.quota_us = cfg.cpu_quota.quota_us;
+
+        LOGI("matched target app %s: fps=%u, cores=%s, quota=%u",
+             req.package_name, resp.target_fps, resp.affinity_cores, resp.quota_us);
+    } else {
+        resp.should_throttle = 0;
+        LOGD("package %s not in throttler config", req.package_name);
+    }
+
+    IpcHeader resp_hdr{IPC_MAGIC, IPC_VERSION, CMD_CHECK_APP, sizeof(resp)};
+    write_exact(fd, &resp_hdr, sizeof(resp_hdr));
+    write_exact(fd, &resp, sizeof(resp));
+}
+
+void CompanionManager::handle_apply_root(int fd, const IpcHeader &hdr) {
+    if (hdr.payload_size != sizeof(IpcApplyRootReq)) {
+        LOGE("invalid payload size for CMD_APPLY_ROOT: %u", hdr.payload_size);
+        return;
+    }
+
+    IpcApplyRootReq req{};
+    if (!read_exact(fd, &req, sizeof(req))) {
+        LOGE("failed to read IpcApplyRootReq");
+        return;
+    }
+
+    req.package_name[sizeof(req.package_name) - 1] = '\0';
+    LOGI("applying root constraints to pid %d (%s)", req.pid, req.package_name);
+
+    AppConfig cfg{};
+    cfg.package_name = req.package_name;
+    cfg.cpu_quota.enabled = (req.cgroup_enabled != 0);
+    cfg.cpu_quota.period_us = req.period_us;
+    cfg.cpu_quota.quota_us = req.quota_us;
+    cfg.affinity.enabled = (req.cpuset_enabled != 0);
+    strncpy(cfg.affinity.cores_str, req.cpuset_cores, sizeof(cfg.affinity.cores_str) - 1);
+
+    bool all_ok = true;
+    for (auto &sub : subsystems_) {
+        if (!sub->apply_to_process(req.pid, cfg)) {
+            LOGW("subsystem %s failed for pid %d", sub->name(), req.pid);
+            all_ok = false;
+        }
+    }
+
+    IpcApplyRootResp resp{};
+    resp.success = all_ok ? 1 : 0;
+    if (!all_ok) {
+        strncpy(resp.error_msg, "partial or total root subsystem failure", sizeof(resp.error_msg) - 1);
+    }
+
+    IpcHeader resp_hdr{IPC_MAGIC, IPC_VERSION, CMD_APPLY_ROOT, sizeof(resp)};
+    write_exact(fd, &resp_hdr, sizeof(resp_hdr));
+    write_exact(fd, &resp, sizeof(resp));
+}
+
+void CompanionManager::handle_connection(int fd) {
+    init();
+
+    IpcHeader hdr{};
+    if (!read_exact(fd, &hdr, sizeof(hdr))) {
+        return;
+    }
+
+    if (hdr.magic != IPC_MAGIC || hdr.version != IPC_VERSION) {
+        LOGE("invalid IPC header magic (0x%08X) or version (%u)", hdr.magic, hdr.version);
+        return;
+    }
+
+    switch (hdr.command) {
+        case CMD_CHECK_APP:
+            handle_check_app(fd, hdr);
+            break;
+        case CMD_APPLY_ROOT:
+            handle_apply_root(fd, hdr);
+            break;
+        default:
+            LOGW("unknown IPC command: %u", hdr.command);
+            break;
+    }
+}
+
+} // namespace throttler

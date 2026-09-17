@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "defaults": {
+    "fps_limit": {
+      "enabled": false,
+      "target_fps": 60
+    },
+    "affinity": {
+      "enabled": false,
+      "cores": "0-3"
+    },
+    "cpu_quota": {
+      "enabled": false,
+      "utilization_percent": 100,
+      "period_us": 100000
+    }
+  },
+  "apps": {
+    "com.example.game": {
+      "fps_limit": {
+        "enabled": true,
+        "target_fps": 45
+      },
+      "affinity": {
+        "enabled": true,
+        "cores": "0-3"
+      },
+      "cpu_quota": {
+        "enabled": true,
+        "utilization_percent": 70,
+        "period_us": 100000
+      }
+    },
+    "com.YoStarEN.AzurLane": {
+      "fps_limit": {
+        "enabled": true,
+        "target_fps": 45
+      },
+      "affinity": {
+        "enabled": true,
+        "cores": "0-3"
+      },
+      "cpu_quota": {
+        "enabled": true,
+        "utilization_percent": 70,
+        "period_us": 100000
+      }
+    }
+  }
+}

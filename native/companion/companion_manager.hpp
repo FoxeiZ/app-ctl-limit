@@ -1,0 +1,32 @@
+#ifndef ZYGISK_THROTTLER_COMPANION_MANAGER_HPP
+#define ZYGISK_THROTTLER_COMPANION_MANAGER_HPP
+
+#include "cgroup_subsystem.hpp"
+#include "cpuset_subsystem.hpp"
+#include "../config.hpp"
+#include "../types.hpp"
+#include <vector>
+#include <memory>
+
+namespace throttler {
+
+class CompanionManager {
+public:
+    static CompanionManager &instance();
+
+    bool init();
+    void handle_connection(int fd);
+
+private:
+    CompanionManager();
+
+    std::vector<std::unique_ptr<IRootSubsystem>> subsystems_;
+    bool initialized_ = false;
+
+    void handle_check_app(int fd, const IpcHeader &hdr);
+    void handle_apply_root(int fd, const IpcHeader &hdr);
+};
+
+} // namespace throttler
+
+#endif

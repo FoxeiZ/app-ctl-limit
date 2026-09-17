@@ -1,0 +1,6 @@
+[submodule "native/thirdparty/cJSON"]
+	path = native/thirdparty/cJSON
+	url = https://github.com/DaveGamble/cJSON.git
+[submodule "native/thirdparty/shadowhook"]
+	path = native/thirdparty/shadowhook
+	url = https://github.com/bytedance/android-inline-hook.git

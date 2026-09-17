@@ -1,0 +1,67 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Build Debug (arm64-v8a)",
+            "type": "shell",
+            "command": "uv run python build.py build -a arm64-v8a",
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": "$gcc"
+        },
+        {
+            "label": "Build Release (arm64-v8a)",
+            "type": "shell",
+            "command": "uv run python build.py -t release build -a arm64-v8a",
+            "group": "build",
+            "problemMatcher": "$gcc"
+        },
+        {
+            "label": "Config CMake (Generate compile_commands.json)",
+            "type": "shell",
+            "command": "uv run python build.py config -a arm64-v8a",
+            "group": "build",
+            "problemMatcher": "$gcc"
+        },
+        {
+            "label": "Package Module Zip",
+            "type": "shell",
+            "command": "uv run python build.py -t release zip",
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "Deploy & Test zctl",
+            "type": "shell",
+            "command": "adb push output/native/debug/bin/arm64-v8a/zctl /data/local/tmp/zctl && adb shell \"su -c 'chmod 755 /data/local/tmp/zctl && /data/local/tmp/zctl status'\"",
+            "dependsOn": "Build Debug (arm64-v8a)",
+            "problemMatcher": []
+        },
+        {
+            "label": "Flash Module (via ADB)",
+            "type": "shell",
+            "command": "uv run python build.py flash",
+            "dependsOn": "Package Module Zip",
+            "problemMatcher": []
+        },
+        {
+            "label": "Logcat Stream (Zygisk Throttler)",
+            "type": "shell",
+            "command": "adb logcat -v time -s ZygiskThrottler ZygiskThrottlerCompanion ZygiskThrottlerCgroup ZygiskThrottlerCpuset ZygiskThrottlerLimiter ZygiskThrottlerHooks ShadowHook",
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated"
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "Start Remote lldb-server on Device",
+            "type": "shell",
+            "command": "adb push E:/dev/SDK/Android/ndk/30.0.16248370/toolchains/llvm/prebuilt/windows-x86_64/lib/clang/21/lib/linux/aarch64/lldb-server /data/local/tmp/lldb-server && adb forward tcp:5039 tcp:5039 && adb shell \"su -c 'chmod 755 /data/local/tmp/lldb-server && /data/local/tmp/lldb-server platform --listen \"*:5039\"'\"",
+            "isBackground": true,
+            "problemMatcher": []
+        }
+    ]
+}

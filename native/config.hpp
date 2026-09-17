@@ -1,0 +1,38 @@
+#ifndef ZYGISK_THROTTLER_CONFIG_HPP
+#define ZYGISK_THROTTLER_CONFIG_HPP
+
+#include "types.hpp"
+#include <string>
+#include <optional>
+#include <sys/stat.h>
+
+namespace throttler {
+
+constexpr const char *DEFAULT_CONFIG_PATH = "/data/adb/modules/zygisk_throttler/config.json";
+
+uint64_t parse_cores_mask(const char *cores_str);
+int count_mask_cores(uint64_t mask);
+uint32_t calculate_quota_us(uint32_t period_us, uint32_t utilization_percent, int num_cores);
+
+class ConfigManager {
+public:
+    static ConfigManager &instance();
+
+    bool load_from_file(const std::string &path = DEFAULT_CONFIG_PATH, bool force = false);
+    bool save_to_file(const std::string &path = DEFAULT_CONFIG_PATH);
+
+    std::optional<AppConfig> find_app_config(const std::string &package_name);
+    void set_app_config(const AppConfig &app_cfg);
+    bool remove_app_config(const std::string &package_name);
+
+    const ThrottlerConfig &get_config() const { return config_; }
+
+private:
+    ConfigManager() = default;
+    time_t last_mtime_ = 0;
+    ThrottlerConfig config_;
+};
+
+} // namespace throttler
+
+#endif

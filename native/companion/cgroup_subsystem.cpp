@@ -1,0 +1,145 @@
+#include "cgroup_subsystem.hpp"
+
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <fstream>
+#include <android/log.h>
+
+#define TAG "ZygiskThrottlerCgroup"
+#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+namespace throttler {
+
+bool CgroupSubsystem::write_file(const std::string &path, const std::string &content) {
+    int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        LOGW("failed to open for write: %s", path.c_str());
+        return false;
+    }
+    ssize_t written = write(fd, content.c_str(), content.length());
+    close(fd);
+    return written == static_cast<ssize_t>(content.length());
+}
+
+static bool create_dir_if_missing(const std::string &dir_path) {
+    struct stat st;
+    if (stat(dir_path.c_str(), &st) == 0) {
+        return S_ISDIR(st.st_mode);
+    }
+    return mkdir(dir_path.c_str(), 0755) == 0;
+}
+
+bool CgroupSubsystem::detect_cgroup_version() {
+    struct stat st;
+    // check cgroup v2 root and verify cpu controller is available
+    if (stat("/sys/fs/cgroup/cgroup.controllers", &st) == 0) {
+        std::ifstream f("/sys/fs/cgroup/cgroup.controllers");
+        std::string controllers;
+        if (f.is_open()) {
+            std::getline(f, controllers);
+        }
+        if (controllers.find("cpu") != std::string::npos) {
+            is_v2_ = true;
+            base_path_ = "/sys/fs/cgroup/zygisk_throttler";
+            LOGI("cgroup v2 detected at /sys/fs/cgroup");
+            return true;
+        }
+    }
+
+    // fallback to cgroup v1
+    if (stat("/dev/cpuctl", &st) == 0) {
+        is_v2_ = false;
+        base_path_ = "/dev/cpuctl/zygisk_throttler";
+        LOGI("cgroup v1 detected at /dev/cpuctl");
+        return true;
+    }
+
+    LOGE("neither cgroup v2 nor v1 cpuctl found");
+    return false;
+}
+
+bool CgroupSubsystem::init() {
+    if (!detect_cgroup_version()) {
+        return false;
+    }
+
+    create_dir_if_missing(base_path_);
+
+    if (is_v2_) {
+        // enable cpu controller in parent subtree control
+        write_file("/sys/fs/cgroup/cgroup.subtree_control", "+cpu");
+        write_file(base_path_ + "/cgroup.subtree_control", "+cpu");
+    }
+
+    return true;
+}
+
+bool CgroupSubsystem::setup_v2_hierarchy(const std::string &pkg, uint32_t quota_us, uint32_t period_us) {
+    std::string app_dir = base_path_ + "/" + pkg;
+    if (!create_dir_if_missing(app_dir)) {
+        LOGE("failed to create cgroup v2 directory: %s", app_dir.c_str());
+        return false;
+    }
+
+    // format: "<quota_us> <period_us>"
+    std::string max_val = std::to_string(quota_us) + " " + std::to_string(period_us);
+    std::string max_path = app_dir + "/cpu.max";
+    if (!write_file(max_path, max_val)) {
+        LOGE("failed to write %s to %s", max_val.c_str(), max_path.c_str());
+        return false;
+    }
+
+    LOGI("cgroup v2 configured for %s: cpu.max=%s", pkg.c_str(), max_val.c_str());
+    return true;
+}
+
+bool CgroupSubsystem::setup_v1_hierarchy(const std::string &pkg, uint32_t quota_us, uint32_t period_us) {
+    std::string app_dir = base_path_ + "/" + pkg;
+    if (!create_dir_if_missing(app_dir)) {
+        LOGE("failed to create cgroup v1 directory: %s", app_dir.c_str());
+        return false;
+    }
+
+    if (period_us > 0) {
+        uint32_t shares = std::max(2U, (1024U * quota_us) / period_us);
+        write_file(app_dir + "/cpu.shares", std::to_string(shares));
+    }
+
+    write_file(app_dir + "/cpu.cfs_period_us", std::to_string(period_us));
+    write_file(app_dir + "/cpu.cfs_quota_us", std::to_string(quota_us));
+
+    LOGI("cgroup v1 configured for %s: quota=%u period=%u", pkg.c_str(), quota_us, period_us);
+    return true;
+}
+
+bool CgroupSubsystem::attach_pid(const std::string &pkg, int pid) {
+    std::string target_file = base_path_ + "/" + pkg + (is_v2_ ? "/cgroup.procs" : "/tasks");
+    std::string pid_str = std::to_string(pid);
+    if (!write_file(target_file, pid_str)) {
+        LOGE("failed to attach pid %d to %s", pid, target_file.c_str());
+        return false;
+    }
+    LOGI("attached pid %d to %s", pid, target_file.c_str());
+    return true;
+}
+
+bool CgroupSubsystem::apply_to_process(int pid, const AppConfig &config) {
+    if (!config.cpu_quota.enabled) {
+        return true;
+    }
+
+    const std::string &pkg = config.package_name;
+    uint32_t quota = config.cpu_quota.quota_us;
+    uint32_t period = config.cpu_quota.period_us;
+
+    bool ok = is_v2_ ? setup_v2_hierarchy(pkg, quota, period) : setup_v1_hierarchy(pkg, quota, period);
+    if (!ok) return false;
+
+    return attach_pid(pkg, pid);
+}
+
+} // namespace throttler

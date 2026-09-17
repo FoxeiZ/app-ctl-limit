@@ -1,0 +1,40 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Attach to Android App Process (Zygisk Hook)",
+            "type": "lldb",
+            "request": "custom",
+            "targetCreateCommands": [
+                "target create ${workspaceFolder}/output/unstripped/debug/arm64-v8a/libzygisk_throttler.so",
+                "settings set target.exec-search-paths ${workspaceFolder}/output/unstripped/debug/arm64-v8a"
+            ],
+            "processCreateCommands": [
+                "platform select remote-android",
+                "platform connect connect://localhost:5039",
+                "platform process attach -p ${input:targetPid}"
+            ]
+        },
+        {
+            "name": "Debug zctl on Device",
+            "type": "lldb",
+            "request": "custom",
+            "targetCreateCommands": [
+                "target create ${workspaceFolder}/output/unstripped/debug/arm64-v8a/zctl",
+                "settings set target.exec-search-paths ${workspaceFolder}/output/unstripped/debug/arm64-v8a"
+            ],
+            "processCreateCommands": [
+                "platform select remote-android",
+                "platform connect connect://localhost:5039",
+                "platform process launch --stop-at-entry -w /data/local/tmp -- /data/local/tmp/zctl status"
+            ]
+        }
+    ],
+    "inputs": [
+        {
+            "id": "targetPid",
+            "type": "promptString",
+            "description": "Enter Target Process PID (find via 'adb shell pidof <package>')"
+        }
+    ]
+}

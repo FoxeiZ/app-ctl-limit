@@ -1,0 +1,7 @@
+id=${moduleId}
+name=${moduleName}
+version=${versionName}
+versionCode=${versionCode}
+author=FoxeiZ
+description=Resource throttling (CPU core affinity, cgroup quota), Vulkan/EGL FPS limiter, and zctl CLI tool.
+#updateJson=
