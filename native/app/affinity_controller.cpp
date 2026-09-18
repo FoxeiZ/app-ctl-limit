@@ -1,7 +1,7 @@
 #include "affinity_controller.hpp"
 
-#include <unistd.h>
 #include <android/log.h>
+#include <unistd.h>
 
 #define TAG "ZygiskThrottlerAffinity"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
@@ -31,7 +31,8 @@ bool AffinityController::init(const AppConfig &config) {
 }
 
 void AffinityController::post_specialize() {
-    if (!enabled_ || mask_ == 0) return;
+    if (!enabled_ || mask_ == 0)
+        return;
 
     // apply affinity to calling main thread; child threads will inherit
     if (sched_setaffinity(0, sizeof(cpu_set_t), &cpu_set_) != 0) {

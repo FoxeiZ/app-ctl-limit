@@ -1,12 +1,12 @@
 #ifndef ZYGISK_THROTTLER_APP_MANAGER_HPP
 #define ZYGISK_THROTTLER_APP_MANAGER_HPP
 
-#include "../types.hpp"
 #include "../subsystem.hpp"
+#include "../types.hpp"
 #include "../zygisk.hpp"
-#include <vector>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace throttler {
 

@@ -11,6 +11,7 @@ public:
     const char *name() const override { return "CgroupSubsystem"; }
     bool init() override;
     bool apply_to_process(int pid, const AppConfig &config) override;
+    bool unthrottle_process(int pid, const std::string &pkg);
 
     bool is_v2() const { return is_v2_; }
 

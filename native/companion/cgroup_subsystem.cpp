@@ -1,10 +1,10 @@
 #include "cgroup_subsystem.hpp"
 
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <fstream>
 #include <android/log.h>
+#include <fcntl.h>
+#include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define TAG "ZygiskThrottlerCgroup"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
@@ -127,9 +127,30 @@ bool CgroupSubsystem::attach_pid(const std::string &pkg, int pid) {
     return true;
 }
 
+bool CgroupSubsystem::unthrottle_process(int pid, const std::string &pkg) {
+    std::string pid_str = std::to_string(pid);
+    if (is_v2_) {
+        std::string app_dir = base_path_ + "/" + pkg;
+        // reset quota to unthrottled maximum
+        write_file(app_dir + "/cpu.max", "max 100000");
+        // move process back to root cgroup
+        write_file("/sys/fs/cgroup/cgroup.procs", pid_str);
+    } else {
+        std::string app_dir = base_path_ + "/" + pkg;
+        // reset cfs quota to unthrottled and restore standard shares
+        write_file(app_dir + "/cpu.cfs_quota_us", "-1");
+        write_file(app_dir + "/cpu.shares", "1024");
+        // move process back to root cpuctl
+        write_file("/dev/cpuctl/tasks", pid_str);
+    }
+
+    LOGI("unthrottled pid %d from cgroup quota for %s", pid, pkg.c_str());
+    return true;
+}
+
 bool CgroupSubsystem::apply_to_process(int pid, const AppConfig &config) {
     if (!config.cpu_quota.enabled) {
-        return true;
+        return unthrottle_process(pid, config.package_name);
     }
 
     const std::string &pkg = config.package_name;
@@ -137,7 +158,8 @@ bool CgroupSubsystem::apply_to_process(int pid, const AppConfig &config) {
     uint32_t period = config.cpu_quota.period_us;
 
     bool ok = is_v2_ ? setup_v2_hierarchy(pkg, quota, period) : setup_v1_hierarchy(pkg, quota, period);
-    if (!ok) return false;
+    if (!ok)
+        return false;
 
     return attach_pid(pkg, pid);
 }

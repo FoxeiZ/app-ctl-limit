@@ -3,8 +3,8 @@
 #include "fps_limiter_controller.hpp"
 #include "graphics_hooks.hpp"
 
-#include <unistd.h>
 #include <android/log.h>
+#include <unistd.h>
 
 #define TAG "ZygiskThrottlerApp"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
@@ -33,7 +33,8 @@ static bool read_all(int fd, void *buf, size_t len) {
     size_t total = 0;
     while (total < len) {
         ssize_t n = read(fd, p + total, len - total);
-        if (n <= 0) return false;
+        if (n <= 0)
+            return false;
         total += n;
     }
     return true;
@@ -44,7 +45,8 @@ static bool write_all(int fd, const void *buf, size_t len) {
     size_t total = 0;
     while (total < len) {
         ssize_t n = write(fd, p + total, len - total);
-        if (n <= 0) return false;
+        if (n <= 0)
+            return false;
         total += n;
     }
     return true;
@@ -57,8 +59,8 @@ bool AppManager::query_companion_config(const char *process_name) {
         return false;
     }
 
-    IpcHeader hdr{IPC_MAGIC, IPC_VERSION, CMD_CHECK_APP, sizeof(IpcCheckAppReq)};
-    IpcCheckAppReq req{};
+    IpcHeader hdr { IPC_MAGIC, IPC_VERSION, CMD_CHECK_APP, sizeof(IpcCheckAppReq) };
+    IpcCheckAppReq req { };
     strncpy(req.package_name, process_name, sizeof(req.package_name) - 1);
 
     if (!write_all(fd, &hdr, sizeof(hdr)) || !write_all(fd, &req, sizeof(req))) {
@@ -66,8 +68,8 @@ bool AppManager::query_companion_config(const char *process_name) {
         return false;
     }
 
-    IpcHeader resp_hdr{};
-    IpcCheckAppResp resp{};
+    IpcHeader resp_hdr { };
+    IpcCheckAppResp resp { };
     if (!read_all(fd, &resp_hdr, sizeof(resp_hdr)) || !read_all(fd, &resp, sizeof(resp))) {
         close(fd);
         return false;
@@ -100,8 +102,8 @@ bool AppManager::notify_companion_pid(int pid) {
         return false;
     }
 
-    IpcHeader hdr{IPC_MAGIC, IPC_VERSION, CMD_APPLY_ROOT, sizeof(IpcApplyRootReq)};
-    IpcApplyRootReq req{};
+    IpcHeader hdr { IPC_MAGIC, IPC_VERSION, CMD_APPLY_ROOT, sizeof(IpcApplyRootReq) };
+    IpcApplyRootReq req { };
     req.pid = pid;
     strncpy(req.package_name, active_config_.package_name.c_str(), sizeof(req.package_name) - 1);
     req.cgroup_enabled = active_config_.cpu_quota.enabled ? 1 : 0;
@@ -115,8 +117,8 @@ bool AppManager::notify_companion_pid(int pid) {
         return false;
     }
 
-    IpcHeader resp_hdr{};
-    IpcApplyRootResp resp{};
+    IpcHeader resp_hdr { };
+    IpcApplyRootResp resp { };
     if (read_all(fd, &resp_hdr, sizeof(resp_hdr)) && read_all(fd, &resp, sizeof(resp))) {
         LOGI("companion root constraints applied: success=%u", resp.success);
     }
@@ -153,7 +155,8 @@ bool AppManager::on_pre_specialize(const char *process_name) {
 }
 
 void AppManager::on_post_specialize() {
-    if (!should_throttle_) return;
+    if (!should_throttle_)
+        return;
 
     int pid = getpid();
     LOGI("running post_specialize for pid %d (%s)", pid, active_config_.package_name.c_str());

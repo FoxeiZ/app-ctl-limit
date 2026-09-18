@@ -11,6 +11,7 @@ public:
     const char *name() const override { return "CpusetSubsystem"; }
     bool init() override;
     bool apply_to_process(int pid, const AppConfig &config) override;
+    bool unthrottle_process(int pid, const std::string &pkg);
 
 private:
     std::string base_path_ = "/dev/cpuset/zygisk_throttler";

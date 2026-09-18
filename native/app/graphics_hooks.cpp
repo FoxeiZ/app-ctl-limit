@@ -4,11 +4,11 @@
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
-#include <vulkan/vulkan.h>
-#include <dlfcn.h>
-#include <cstring>
-#include <unistd.h>
 #include <android/log.h>
+#include <cstring>
+#include <dlfcn.h>
+#include <unistd.h>
+#include <vulkan/vulkan.h>
 
 #define TAG "ZygiskThrottlerHooks"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
@@ -197,7 +197,6 @@ static EGLBoolean hooked_eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface 
     return EGL_TRUE;
 }
 
-
 static EGLBoolean hooked_eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface surf, EGLnsecsANDROID time) {
     static uint64_t count = 0;
     if (++count <= 5 || count % 30 == 0) {
@@ -215,7 +214,8 @@ static __eglMustCastToProperFunctionPointerType hooked_eglGetProcAddress(const c
         if (strcmp(procname, "eglSwapBuffers") == 0) {
             if (!orig_eglSwapBuffers && orig_eglGetProcAddress) {
                 auto real_fn = orig_eglGetProcAddress(procname);
-                if (real_fn) orig_eglSwapBuffers = reinterpret_cast<EGLSwapBuffersFn>(real_fn);
+                if (real_fn)
+                    orig_eglSwapBuffers = reinterpret_cast<EGLSwapBuffersFn>(real_fn);
             }
             LOGI("eglGetProcAddress intercepted for eglSwapBuffers (tid=%d)", gettid());
             return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(hooked_eglSwapBuffers);
@@ -223,7 +223,8 @@ static __eglMustCastToProperFunctionPointerType hooked_eglGetProcAddress(const c
         if (strcmp(procname, "eglSwapBuffersWithDamageKHR") == 0) {
             if (!orig_eglSwapBuffersWithDamageKHR && orig_eglGetProcAddress) {
                 auto real_fn = orig_eglGetProcAddress(procname);
-                if (real_fn) orig_eglSwapBuffersWithDamageKHR = reinterpret_cast<EGLSwapBuffersWithDamageFn>(real_fn);
+                if (real_fn)
+                    orig_eglSwapBuffersWithDamageKHR = reinterpret_cast<EGLSwapBuffersWithDamageFn>(real_fn);
             }
             LOGI("eglGetProcAddress intercepted for eglSwapBuffersWithDamageKHR (tid=%d)", gettid());
             return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(hooked_eglSwapBuffersWithDamageKHR);
@@ -231,7 +232,8 @@ static __eglMustCastToProperFunctionPointerType hooked_eglGetProcAddress(const c
         if (strcmp(procname, "eglSwapBuffersWithDamageEXT") == 0) {
             if (!orig_eglSwapBuffersWithDamageEXT && orig_eglGetProcAddress) {
                 auto real_fn = orig_eglGetProcAddress(procname);
-                if (real_fn) orig_eglSwapBuffersWithDamageEXT = reinterpret_cast<EGLSwapBuffersWithDamageFn>(real_fn);
+                if (real_fn)
+                    orig_eglSwapBuffersWithDamageEXT = reinterpret_cast<EGLSwapBuffersWithDamageFn>(real_fn);
             }
             LOGI("eglGetProcAddress intercepted for eglSwapBuffersWithDamageEXT (tid=%d)", gettid());
             return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(hooked_eglSwapBuffersWithDamageEXT);

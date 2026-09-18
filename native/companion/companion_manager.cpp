@@ -1,8 +1,8 @@
 #include "companion_manager.hpp"
 
-#include <unistd.h>
-#include <sys/socket.h>
 #include <android/log.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #define TAG "ZygiskThrottlerCompanion"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
@@ -23,7 +23,8 @@ CompanionManager::CompanionManager() {
 }
 
 bool CompanionManager::init() {
-    if (initialized_) return true;
+    if (initialized_)
+        return true;
 
     LOGI("initializing root companion manager");
     ConfigManager::instance().load_from_file();
@@ -41,7 +42,8 @@ static bool read_exact(int fd, void *buf, size_t len) {
     size_t total = 0;
     while (total < len) {
         ssize_t n = read(fd, p + total, len - total);
-        if (n <= 0) return false;
+        if (n <= 0)
+            return false;
         total += n;
     }
     return true;
@@ -52,7 +54,8 @@ static bool write_exact(int fd, const void *buf, size_t len) {
     size_t total = 0;
     while (total < len) {
         ssize_t n = write(fd, p + total, len - total);
-        if (n <= 0) return false;
+        if (n <= 0)
+            return false;
         total += n;
     }
     return true;
@@ -64,7 +67,7 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
         return;
     }
 
-    IpcCheckAppReq req{};
+    IpcCheckAppReq req { };
     if (!read_exact(fd, &req, sizeof(req))) {
         LOGE("failed to read IpcCheckAppReq");
         return;
@@ -78,7 +81,7 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
 
     auto app_cfg_opt = ConfigManager::instance().find_app_config(req.package_name);
 
-    IpcCheckAppResp resp{};
+    IpcCheckAppResp resp { };
     if (app_cfg_opt.has_value()) {
         const auto &cfg = app_cfg_opt.value();
         resp.should_throttle = (cfg.fps_limit.enabled || cfg.affinity.enabled || cfg.cpu_quota.enabled) ? 1 : 0;
@@ -100,7 +103,7 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
         LOGD("package %s not in throttler config", req.package_name);
     }
 
-    IpcHeader resp_hdr{IPC_MAGIC, IPC_VERSION, CMD_CHECK_APP, sizeof(resp)};
+    IpcHeader resp_hdr { IPC_MAGIC, IPC_VERSION, CMD_CHECK_APP, sizeof(resp) };
     write_exact(fd, &resp_hdr, sizeof(resp_hdr));
     write_exact(fd, &resp, sizeof(resp));
 }
@@ -111,7 +114,7 @@ void CompanionManager::handle_apply_root(int fd, const IpcHeader &hdr) {
         return;
     }
 
-    IpcApplyRootReq req{};
+    IpcApplyRootReq req { };
     if (!read_exact(fd, &req, sizeof(req))) {
         LOGE("failed to read IpcApplyRootReq");
         return;
@@ -120,7 +123,7 @@ void CompanionManager::handle_apply_root(int fd, const IpcHeader &hdr) {
     req.package_name[sizeof(req.package_name) - 1] = '\0';
     LOGI("applying root constraints to pid %d (%s)", req.pid, req.package_name);
 
-    AppConfig cfg{};
+    AppConfig cfg { };
     cfg.package_name = req.package_name;
     cfg.cpu_quota.enabled = (req.cgroup_enabled != 0);
     cfg.cpu_quota.period_us = req.period_us;
@@ -136,13 +139,13 @@ void CompanionManager::handle_apply_root(int fd, const IpcHeader &hdr) {
         }
     }
 
-    IpcApplyRootResp resp{};
+    IpcApplyRootResp resp { };
     resp.success = all_ok ? 1 : 0;
     if (!all_ok) {
         strncpy(resp.error_msg, "partial or total root subsystem failure", sizeof(resp.error_msg) - 1);
     }
 
-    IpcHeader resp_hdr{IPC_MAGIC, IPC_VERSION, CMD_APPLY_ROOT, sizeof(resp)};
+    IpcHeader resp_hdr { IPC_MAGIC, IPC_VERSION, CMD_APPLY_ROOT, sizeof(resp) };
     write_exact(fd, &resp_hdr, sizeof(resp_hdr));
     write_exact(fd, &resp, sizeof(resp));
 }
@@ -150,7 +153,7 @@ void CompanionManager::handle_apply_root(int fd, const IpcHeader &hdr) {
 void CompanionManager::handle_connection(int fd) {
     init();
 
-    IpcHeader hdr{};
+    IpcHeader hdr { };
     if (!read_exact(fd, &hdr, sizeof(hdr))) {
         return;
     }
@@ -161,15 +164,15 @@ void CompanionManager::handle_connection(int fd) {
     }
 
     switch (hdr.command) {
-        case CMD_CHECK_APP:
-            handle_check_app(fd, hdr);
-            break;
-        case CMD_APPLY_ROOT:
-            handle_apply_root(fd, hdr);
-            break;
-        default:
-            LOGW("unknown IPC command: %u", hdr.command);
-            break;
+    case CMD_CHECK_APP:
+        handle_check_app(fd, hdr);
+        break;
+    case CMD_APPLY_ROOT:
+        handle_apply_root(fd, hdr);
+        break;
+    default:
+        LOGW("unknown IPC command: %u", hdr.command);
+        break;
     }
 }
 

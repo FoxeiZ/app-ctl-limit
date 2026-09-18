@@ -1,12 +1,12 @@
 #ifndef ZYGISK_THROTTLER_COMPANION_MANAGER_HPP
 #define ZYGISK_THROTTLER_COMPANION_MANAGER_HPP
 
-#include "cgroup_subsystem.hpp"
-#include "cpuset_subsystem.hpp"
 #include "../config.hpp"
 #include "../types.hpp"
-#include <vector>
+#include "cgroup_subsystem.hpp"
+#include "cpuset_subsystem.hpp"
 #include <memory>
+#include <vector>
 
 namespace throttler {
 
