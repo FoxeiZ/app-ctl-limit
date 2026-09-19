@@ -1,7 +1,9 @@
 #include "../companion/cgroup_subsystem.hpp"
 #include "../companion/cpuset_subsystem.hpp"
 #include "../config.hpp"
+#include "../thirdparty/cJSON/cJSON.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <dirent.h>
@@ -19,26 +21,30 @@ static void print_usage(const char *prog) {
     std::cout
         << "Usage: " << prog << " <command> [options]\n\n"
         << "Commands:\n"
-        << "  list                                  List all configured app "
-           "throttling profiles\n"
-        << "  get <package>                         Get configuration for a "
-           "specific package\n"
-        << "  set <package> [options]               Add or update configuration "
-           "for a package\n"
-        << "  remove <package>                      Remove configuration for a "
-           "package\n"
-        << "  status                                Show cgroup status and "
-           "active throttled processes\n"
+        << "  list                                  List all configured app throttling profiles\n"
+        << "  get <package>                         Get configuration for a specific package\n"
+        << "  set <package> [options]               Add or update configuration for a package\n"
+        << "  remove <package>                      Remove configuration for a package\n"
+        << "  status                                Show cgroup status and active throttled processes\n"
         << "\nOptions for 'set':\n"
-        << "  --fps <n>                             Set target frame rate (e.g. "
-           "45)\n"
-        << "  --cores <range|mask>                  Set CPU core affinity (e.g. "
-           "0-3 or 0x0F)\n"
-        << "  --quota <percent>                     Set CPU quota utilization "
-           "percentage (e.g. 70)\n"
-        << "  --enable <fps|affinity|quota>         Enable a specific subsystem\n"
-        << "  --disable <fps|affinity|quota>        Disable a specific "
-           "subsystem\n";
+        << "  --fps <n>                             Set target frame rate (e.g. 45)\n"
+        << "  --cores <range|mask>                  Set CPU core affinity (e.g. 0-3 or 0x0F)\n"
+        << "  --quota <percent>                     Set CPU quota utilization percentage (e.g. 70)\n"
+        << "  --overlay                             Enable FPS overlay\n"
+        << "  --no-overlay                          Disable FPS overlay\n"
+        << "  --overlay-align <tl|tr|bl|br>         Set overlay alignment (top-left, top-right, bottom-left, bottom-right)\n"
+        << "  --overlay-size <small|medium|large>   Set overlay font size\n"
+        << "  --overlay-text-color <color>          Set text color (black, white, green, yellow)\n"
+        << "  --overlay-bg-color <color>            Set background color (black, white, green, yellow)\n"
+        << "  --overlay-border-color <color>        Set border color (black, white, green, yellow)\n"
+        << "  --overlay-shadow-color <color>        Set shadow color (black, white, green, yellow)\n"
+        << "  --overlay-bg-opacity <0-100>          Set background opacity percentage\n"
+        << "  --overlay-border-opacity <0-100>      Set border opacity percentage\n"
+        << "  --overlay-shadow-opacity <0-100>      Set shadow opacity percentage\n"
+        << "  --overlay-interval <ms>               Set update interval in ms (minimum 100)\n"
+        << "  --overlay-template <template>         Set display template (e.g. \"%fps% FPS (%frame_time% ms)\")\n"
+        << "  --enable <fps|affinity|quota|overlay> Enable a specific subsystem\n"
+        << "  --disable <fps|affinity|quota|overlay> Disable a specific subsystem\n";
 }
 
 static void cmd_list() {
@@ -51,10 +57,10 @@ static void cmd_list() {
 
     const auto &cfg = mgr.get_config();
     std::cout << "Total of " << cfg.apps.size() << " app(s) configured\n";
-    std::cout << std::left << std::setw(32) << "PACKAGE" << std::setw(12) << "FPS"
-              << std::setw(14) << "CORES" << std::setw(12) << "QUOTA (%)"
-              << std::setw(14) << "QUOTA (us)" << "\n";
-    std::cout << std::string(84, '-') << "\n";
+    std::cout << std::left << std::setw(30) << "PACKAGE" << std::setw(10) << "FPS"
+              << std::setw(12) << "CORES" << std::setw(12) << "QUOTA (%)"
+              << std::setw(12) << "QUOTA (us)" << std::setw(10) << "OVERLAY" << "\n";
+    std::cout << std::string(88, '-') << "\n";
 
     for (const auto &pair : cfg.apps) {
         const auto &app = pair.second;
@@ -66,10 +72,11 @@ static void cmd_list() {
             ? std::to_string(app.cpu_quota.utilization_percent) + "%"
             : "disabled";
         std::string us_str = app.cpu_quota.enabled ? std::to_string(app.cpu_quota.quota_us) : "-";
+        std::string ov_str = app.overlay.enabled ? "enabled" : "disabled";
 
-        std::cout << std::left << std::setw(32) << app.package_name << std::setw(12)
-                  << fps_str << std::setw(14) << cores_str << std::setw(12)
-                  << quota_str << std::setw(14) << us_str << "\n";
+        std::cout << std::left << std::setw(30) << app.package_name << std::setw(10)
+                  << fps_str << std::setw(12) << cores_str << std::setw(12)
+                  << quota_str << std::setw(12) << us_str << std::setw(10) << ov_str << "\n";
     }
 }
 
@@ -102,7 +109,21 @@ static void cmd_get(const std::string &pkg) {
               << (app.cpu_quota.enabled
                       ? "enabled (" + std::to_string(app.cpu_quota.utilization_percent) + "%, " + std::to_string(app.cpu_quota.quota_us) + " us)"
                       : "disabled")
-              << "\n";
+              << "\n"
+              << "  FPS Overlay: "
+              << (app.overlay.enabled ? "enabled" : "disabled")
+              << "\n"
+              << "    Alignment: " << overlay_alignment_to_str(app.overlay.alignment) << "\n"
+              << "    Font Size: " << overlay_font_size_to_str(app.overlay.font_size) << "\n"
+              << "    Colors:    text: " << overlay_color_to_str(app.overlay.text_color)
+              << ", bg: " << overlay_color_to_str(app.overlay.bg_color)
+              << ", border: " << overlay_color_to_str(app.overlay.border_color)
+              << ", shadow: " << overlay_color_to_str(app.overlay.shadow_color) << "\n"
+              << "    Opacity:   bg: " << static_cast<int>(app.overlay.bg_opacity) << "%"
+              << ", border: " << static_cast<int>(app.overlay.border_opacity) << "%"
+              << ", shadow: " << static_cast<int>(app.overlay.shadow_opacity) << "%\n"
+              << "    Interval:  " << app.overlay.update_interval_ms << " ms\n"
+              << "    Template:  \"" << app.overlay.custom_template << "\"\n";
 }
 
 static std::vector<int> find_running_pids(const std::string &pkg) {
@@ -166,7 +187,53 @@ static void reset_threads_affinity(int pid) {
     apply_threads_affinity(pid, &all_cpus);
 }
 
+static void sync_overlay_cache_file(const std::string &pkg, const OverlayConfig &overlay) {
+    std::string cache_dir = "/data/data/" + pkg + "/cache";
+    struct stat st;
+    if (stat(cache_dir.c_str(), &st) != 0) {
+        return;
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "enabled", overlay.enabled);
+    cJSON_AddNumberToObject(root, "alignment", static_cast<int>(overlay.alignment));
+    cJSON_AddNumberToObject(root, "font_size", static_cast<int>(overlay.font_size));
+    cJSON_AddNumberToObject(root, "text_color", static_cast<int>(overlay.text_color));
+    cJSON_AddNumberToObject(root, "bg_color", static_cast<int>(overlay.bg_color));
+    cJSON_AddNumberToObject(root, "border_color", static_cast<int>(overlay.border_color));
+    cJSON_AddNumberToObject(root, "shadow_color", static_cast<int>(overlay.shadow_color));
+    cJSON_AddNumberToObject(root, "bg_opacity", overlay.bg_opacity);
+    cJSON_AddNumberToObject(root, "border_opacity", overlay.border_opacity);
+    cJSON_AddNumberToObject(root, "shadow_opacity", overlay.shadow_opacity);
+    cJSON_AddNumberToObject(root, "update_interval_ms", overlay.update_interval_ms);
+    cJSON_AddStringToObject(root, "template", overlay.custom_template);
+
+    char *json_txt = cJSON_Print(root);
+    if (!json_txt) {
+        cJSON_Delete(root);
+        return;
+    }
+
+    std::string file_path = cache_dir + "/throttler_overlay.json";
+    std::string tmp_path = file_path + ".tmp";
+
+    FILE *fp = fopen(tmp_path.c_str(), "w");
+    if (fp) {
+        fputs(json_txt, fp);
+        fflush(fp);
+        fsync(fileno(fp));
+        fclose(fp);
+        chown(tmp_path.c_str(), st.st_uid, st.st_gid);
+        chmod(tmp_path.c_str(), 0644);
+        rename(tmp_path.c_str(), file_path.c_str());
+    }
+    free(json_txt);
+    cJSON_Delete(root);
+}
+
 static void apply_live_updates(const std::string &pkg, const AppConfig &cfg) {
+    sync_overlay_cache_file(pkg, cfg.overlay);
+
     std::vector<int> pids = find_running_pids(pkg);
     if (pids.empty()) {
         std::cout << "note: process " << pkg << " is not currently running\n";
@@ -213,14 +280,14 @@ static void apply_live_updates(const std::string &pkg, const AppConfig &cfg) {
             reset_threads_affinity(pid);
         }
 
-        // live update fps limiter via real-time signal
+        // live update fps limiter and overlay via real-time signal
         union sigval val;
         val.sival_int = cfg.fps_limit.enabled ? static_cast<int>(cfg.fps_limit.target_fps) : 0;
         int sig = get_fps_signal();
         if (sigqueue(pid, sig, val) == 0) {
             std::cout << "live updated FPS limit to "
                       << (cfg.fps_limit.enabled ? (std::to_string(cfg.fps_limit.target_fps) + " fps") : "disabled")
-                      << " for PID " << pid << " (" << pkg << ")\n";
+                      << " and synced overlay for PID " << pid << " (" << pkg << ")\n";
         } else {
             std::cerr << "warning: sigqueue failed for PID " << pid << ": " << strerror(errno) << "\n";
         }
@@ -259,6 +326,48 @@ static void cmd_set(int argc, char **argv) {
         } else if (arg == "--quota" && i + 1 < argc) {
             cfg.cpu_quota.utilization_percent = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
             cfg.cpu_quota.enabled = true;
+        } else if (arg == "--overlay") {
+            cfg.overlay.enabled = true;
+        } else if (arg == "--no-overlay") {
+            cfg.overlay.enabled = false;
+        } else if (arg == "--overlay-align" && i + 1 < argc) {
+            cfg.overlay.alignment = str_to_overlay_alignment(argv[++i]);
+            cfg.overlay.enabled = true;
+        } else if (arg == "--overlay-size" && i + 1 < argc) {
+            cfg.overlay.font_size = str_to_overlay_font_size(argv[++i]);
+            cfg.overlay.enabled = true;
+        } else if (arg == "--overlay-text-color" && i + 1 < argc) {
+            cfg.overlay.text_color = str_to_overlay_color(argv[++i]);
+            cfg.overlay.enabled = true;
+        } else if (arg == "--overlay-bg-color" && i + 1 < argc) {
+            cfg.overlay.bg_color = str_to_overlay_color(argv[++i]);
+            cfg.overlay.enabled = true;
+        } else if (arg == "--overlay-border-color" && i + 1 < argc) {
+            cfg.overlay.border_color = str_to_overlay_color(argv[++i]);
+            cfg.overlay.enabled = true;
+        } else if (arg == "--overlay-shadow-color" && i + 1 < argc) {
+            cfg.overlay.shadow_color = str_to_overlay_color(argv[++i]);
+            cfg.overlay.enabled = true;
+        } else if (arg == "--overlay-bg-opacity" && i + 1 < argc) {
+            long op = strtol(argv[++i], nullptr, 10);
+            cfg.overlay.bg_opacity = static_cast<uint8_t>(std::clamp<long>(op, 0, 100));
+            cfg.overlay.enabled = true;
+        } else if (arg == "--overlay-border-opacity" && i + 1 < argc) {
+            long op = strtol(argv[++i], nullptr, 10);
+            cfg.overlay.border_opacity = static_cast<uint8_t>(std::clamp<long>(op, 0, 100));
+            cfg.overlay.enabled = true;
+        } else if (arg == "--overlay-shadow-opacity" && i + 1 < argc) {
+            long op = strtol(argv[++i], nullptr, 10);
+            cfg.overlay.shadow_opacity = static_cast<uint8_t>(std::clamp<long>(op, 0, 100));
+            cfg.overlay.enabled = true;
+        } else if (arg == "--overlay-interval" && i + 1 < argc) {
+            unsigned long ms = strtoul(argv[++i], nullptr, 10);
+            cfg.overlay.update_interval_ms = static_cast<uint32_t>(std::max<unsigned long>(ms, 100));
+            cfg.overlay.enabled = true;
+        } else if (arg == "--overlay-template" && i + 1 < argc) {
+            strncpy(cfg.overlay.custom_template, argv[++i], sizeof(cfg.overlay.custom_template) - 1);
+            cfg.overlay.custom_template[sizeof(cfg.overlay.custom_template) - 1] = '\0';
+            cfg.overlay.enabled = true;
         } else if (arg == "--enable" && i + 1 < argc) {
             std::string sub = argv[++i];
             if (sub == "fps")
@@ -267,6 +376,8 @@ static void cmd_set(int argc, char **argv) {
                 cfg.affinity.enabled = true;
             else if (sub == "quota")
                 cfg.cpu_quota.enabled = true;
+            else if (sub == "overlay")
+                cfg.overlay.enabled = true;
         } else if (arg == "--disable" && i + 1 < argc) {
             std::string sub = argv[++i];
             if (sub == "fps")
@@ -275,6 +386,8 @@ static void cmd_set(int argc, char **argv) {
                 cfg.affinity.enabled = false;
             else if (sub == "quota")
                 cfg.cpu_quota.enabled = false;
+            else if (sub == "overlay")
+                cfg.overlay.enabled = false;
         }
     }
 
@@ -297,6 +410,11 @@ static void cmd_remove(const std::string &pkg) {
     if (mgr.remove_app_config(pkg)) {
         if (mgr.save_to_file()) {
             std::cout << "successfully removed config for " << pkg << "\n";
+
+            OverlayConfig disabled_overlay;
+            disabled_overlay.enabled = false;
+            sync_overlay_cache_file(pkg, disabled_overlay);
+
             std::vector<int> pids = find_running_pids(pkg);
 
             CgroupSubsystem cgroup;

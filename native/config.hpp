@@ -14,6 +14,15 @@ uint64_t parse_cores_mask(const char *cores_str);
 int count_mask_cores(uint64_t mask);
 uint32_t calculate_quota_us(uint32_t period_us, uint32_t utilization_percent, int num_cores);
 
+const char *overlay_alignment_to_str(OverlayAlignment align);
+OverlayAlignment str_to_overlay_alignment(const char *str);
+
+const char *overlay_font_size_to_str(OverlayFontSize size);
+OverlayFontSize str_to_overlay_font_size(const char *str);
+
+const char *overlay_color_to_str(OverlayColor col);
+OverlayColor str_to_overlay_color(const char *str);
+
 class ConfigManager {
 public:
     static ConfigManager &instance();

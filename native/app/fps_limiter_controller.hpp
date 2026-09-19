@@ -31,6 +31,10 @@ private:
     uint64_t last_presentation_ns_ = 0;
     uint64_t frame_count_ = 0;
     uint64_t last_log_ns_ = 0;
+    uint64_t fps_window_start_ns_ = 0;
+    uint32_t fps_window_frames_ = 0;
+    double current_calculated_fps_ = 0.0;
+    double current_frame_time_ms_ = 0.0;
 };
 
 } // namespace throttler

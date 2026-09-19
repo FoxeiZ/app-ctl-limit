@@ -5,6 +5,7 @@
 #include <sstream>
 #include <cstdio>
 #include <unistd.h>
+#include <algorithm>
 #include <android/log.h>
 
 #define TAG "ZygiskThrottlerConfig"
@@ -67,6 +68,58 @@ ConfigManager &ConfigManager::instance() {
     return mgr;
 }
 
+const char *overlay_alignment_to_str(OverlayAlignment align) {
+    switch (align) {
+        case OverlayAlignment::TOP_RIGHT: return "top-right";
+        case OverlayAlignment::BOTTOM_LEFT: return "bottom-left";
+        case OverlayAlignment::BOTTOM_RIGHT: return "bottom-right";
+        case OverlayAlignment::TOP_LEFT:
+        default: return "top-left";
+    }
+}
+
+OverlayAlignment str_to_overlay_alignment(const char *str) {
+    if (!str) return OverlayAlignment::TOP_LEFT;
+    if (strcmp(str, "top-right") == 0 || strcmp(str, "tr") == 0) return OverlayAlignment::TOP_RIGHT;
+    if (strcmp(str, "bottom-left") == 0 || strcmp(str, "bl") == 0) return OverlayAlignment::BOTTOM_LEFT;
+    if (strcmp(str, "bottom-right") == 0 || strcmp(str, "br") == 0) return OverlayAlignment::BOTTOM_RIGHT;
+    return OverlayAlignment::TOP_LEFT;
+}
+
+const char *overlay_font_size_to_str(OverlayFontSize size) {
+    switch (size) {
+        case OverlayFontSize::SMALL: return "small";
+        case OverlayFontSize::LARGE: return "large";
+        case OverlayFontSize::MEDIUM:
+        default: return "medium";
+    }
+}
+
+OverlayFontSize str_to_overlay_font_size(const char *str) {
+    if (!str) return OverlayFontSize::MEDIUM;
+    if (strcmp(str, "small") == 0) return OverlayFontSize::SMALL;
+    if (strcmp(str, "large") == 0) return OverlayFontSize::LARGE;
+    return OverlayFontSize::MEDIUM;
+}
+
+const char *overlay_color_to_str(OverlayColor col) {
+    switch (col) {
+        case OverlayColor::BLACK: return "black";
+        case OverlayColor::WHITE: return "white";
+        case OverlayColor::YELLOW: return "yellow";
+        case OverlayColor::GREEN:
+        default: return "green";
+    }
+}
+
+OverlayColor str_to_overlay_color(const char *str) {
+    if (!str) return OverlayColor::GREEN;
+    if (strcmp(str, "black") == 0) return OverlayColor::BLACK;
+    if (strcmp(str, "white") == 0) return OverlayColor::WHITE;
+    if (strcmp(str, "yellow") == 0) return OverlayColor::YELLOW;
+    return OverlayColor::GREEN;
+}
+
 static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defaults) {
     // fps limit
     cJSON *fps = cJSON_GetObjectItem(item, "fps_limit");
@@ -110,6 +163,62 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
 
     int cores = count_mask_cores(cfg.affinity.mask);
     cfg.cpu_quota.quota_us = calculate_quota_us(cfg.cpu_quota.period_us, cfg.cpu_quota.utilization_percent, cores);
+
+    // overlay
+    cJSON *ov = cJSON_GetObjectItem(item, "overlay");
+    if (ov) {
+        cJSON *en = cJSON_GetObjectItem(ov, "enabled");
+        cfg.overlay.enabled = en ? cJSON_IsTrue(en) : defaults.overlay.enabled;
+
+        cJSON *al = cJSON_GetObjectItem(ov, "alignment");
+        cfg.overlay.alignment = al && al->valuestring ? str_to_overlay_alignment(al->valuestring) : defaults.overlay.alignment;
+
+        cJSON *fs = cJSON_GetObjectItem(ov, "font_size");
+        cfg.overlay.font_size = fs && fs->valuestring ? str_to_overlay_font_size(fs->valuestring) : defaults.overlay.font_size;
+
+        cJSON *colors = cJSON_GetObjectItem(ov, "colors");
+        if (colors) {
+            cJSON *tc = cJSON_GetObjectItem(colors, "text");
+            cfg.overlay.text_color = tc && tc->valuestring ? str_to_overlay_color(tc->valuestring) : defaults.overlay.text_color;
+            cJSON *bg = cJSON_GetObjectItem(colors, "background");
+            cfg.overlay.bg_color = bg && bg->valuestring ? str_to_overlay_color(bg->valuestring) : defaults.overlay.bg_color;
+            cJSON *bd = cJSON_GetObjectItem(colors, "border");
+            cfg.overlay.border_color = bd && bd->valuestring ? str_to_overlay_color(bd->valuestring) : defaults.overlay.border_color;
+            cJSON *sh = cJSON_GetObjectItem(colors, "shadow");
+            cfg.overlay.shadow_color = sh && sh->valuestring ? str_to_overlay_color(sh->valuestring) : defaults.overlay.shadow_color;
+        } else {
+            cfg.overlay.text_color = defaults.overlay.text_color;
+            cfg.overlay.bg_color = defaults.overlay.bg_color;
+            cfg.overlay.border_color = defaults.overlay.border_color;
+            cfg.overlay.shadow_color = defaults.overlay.shadow_color;
+        }
+
+        cJSON *opacity = cJSON_GetObjectItem(ov, "opacity");
+        if (opacity) {
+            cJSON *bg_op = cJSON_GetObjectItem(opacity, "background");
+            cfg.overlay.bg_opacity = bg_op ? static_cast<uint8_t>(std::clamp(bg_op->valueint, 0, 100)) : defaults.overlay.bg_opacity;
+            cJSON *bd_op = cJSON_GetObjectItem(opacity, "border");
+            cfg.overlay.border_opacity = bd_op ? static_cast<uint8_t>(std::clamp(bd_op->valueint, 0, 100)) : defaults.overlay.border_opacity;
+            cJSON *sh_op = cJSON_GetObjectItem(opacity, "shadow");
+            cfg.overlay.shadow_opacity = sh_op ? static_cast<uint8_t>(std::clamp(sh_op->valueint, 0, 100)) : defaults.overlay.shadow_opacity;
+        } else {
+            cfg.overlay.bg_opacity = defaults.overlay.bg_opacity;
+            cfg.overlay.border_opacity = defaults.overlay.border_opacity;
+            cfg.overlay.shadow_opacity = defaults.overlay.shadow_opacity;
+        }
+
+        cJSON *up = cJSON_GetObjectItem(ov, "update_interval_ms");
+        cfg.overlay.update_interval_ms = up ? std::max(100, up->valueint) : defaults.overlay.update_interval_ms;
+
+        cJSON *tmpl = cJSON_GetObjectItem(ov, "template");
+        if (tmpl && tmpl->valuestring) {
+            strncpy(cfg.overlay.custom_template, tmpl->valuestring, sizeof(cfg.overlay.custom_template) - 1);
+        } else {
+            strncpy(cfg.overlay.custom_template, defaults.overlay.custom_template, sizeof(cfg.overlay.custom_template) - 1);
+        }
+    } else {
+        cfg.overlay = defaults.overlay;
+    }
 }
 
 bool ConfigManager::load_from_file(const std::string &path, bool force) {
@@ -193,6 +302,28 @@ static cJSON *serialize_subsystems(const AppConfig &cfg) {
     cJSON_AddNumberToObject(quota, "utilization_percent", cfg.cpu_quota.utilization_percent);
     cJSON_AddNumberToObject(quota, "period_us", cfg.cpu_quota.period_us);
     cJSON_AddItemToObject(item, "cpu_quota", quota);
+
+    cJSON *ov = cJSON_CreateObject();
+    cJSON_AddBoolToObject(ov, "enabled", cfg.overlay.enabled);
+    cJSON_AddStringToObject(ov, "alignment", overlay_alignment_to_str(cfg.overlay.alignment));
+    cJSON_AddStringToObject(ov, "font_size", overlay_font_size_to_str(cfg.overlay.font_size));
+
+    cJSON *colors = cJSON_CreateObject();
+    cJSON_AddStringToObject(colors, "text", overlay_color_to_str(cfg.overlay.text_color));
+    cJSON_AddStringToObject(colors, "background", overlay_color_to_str(cfg.overlay.bg_color));
+    cJSON_AddStringToObject(colors, "border", overlay_color_to_str(cfg.overlay.border_color));
+    cJSON_AddStringToObject(colors, "shadow", overlay_color_to_str(cfg.overlay.shadow_color));
+    cJSON_AddItemToObject(ov, "colors", colors);
+
+    cJSON *opacity = cJSON_CreateObject();
+    cJSON_AddNumberToObject(opacity, "background", cfg.overlay.bg_opacity);
+    cJSON_AddNumberToObject(opacity, "border", cfg.overlay.border_opacity);
+    cJSON_AddNumberToObject(opacity, "shadow", cfg.overlay.shadow_opacity);
+    cJSON_AddItemToObject(ov, "opacity", opacity);
+
+    cJSON_AddNumberToObject(ov, "update_interval_ms", cfg.overlay.update_interval_ms);
+    cJSON_AddStringToObject(ov, "template", cfg.overlay.custom_template);
+    cJSON_AddItemToObject(item, "overlay", ov);
 
     return item;
 }

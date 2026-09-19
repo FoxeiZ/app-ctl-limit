@@ -1,4 +1,5 @@
 #include "fps_limiter_controller.hpp"
+#include "fps_overlay_controller.hpp"
 #include "../types.hpp"
 
 #include <android/log.h>
@@ -21,6 +22,7 @@ static struct sigaction s_old_sa { };
 static void fps_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     if (info && info->si_code == SI_QUEUE) {
         s_pending_fps.store(info->si_value.sival_int, std::memory_order_release);
+        FpsOverlayController::instance().schedule_reload();
     } else if (s_old_sa.sa_sigaction) {
         s_old_sa.sa_sigaction(sig, info, ucontext);
     } else if (s_old_sa.sa_handler && s_old_sa.sa_handler != SIG_DFL && s_old_sa.sa_handler != SIG_IGN) {
@@ -47,6 +49,11 @@ bool FpsLimiterController::init(const AppConfig &config) {
     last_presentation_ns_ = 0;
     frame_count_ = 0;
     last_log_ns_ = 0;
+    fps_window_start_ns_ = 0;
+    fps_window_frames_ = 0;
+    current_calculated_fps_ = 0.0;
+    current_frame_time_ms_ = 0.0;
+
     if (enabled_) {
         LOGI("fps limiter initialized with target %u fps (%llu ns interval)",
              target_fps_, static_cast<unsigned long long>(frame_interval_ns_));
@@ -55,9 +62,6 @@ bool FpsLimiterController::init(const AppConfig &config) {
 }
 
 void FpsLimiterController::post_specialize() {
-    if (!enabled_)
-        return;
-
     // request minimum timer slack for microsecond sleep accuracy
     prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
 
@@ -91,7 +95,9 @@ static inline uint64_t get_monotonic_ns() {
 
 void FpsLimiterController::pace_frame() {
     int32_t pending = s_pending_fps.exchange(-1, std::memory_order_acq_rel);
-    if (!enabled_ && pending < 0)
+    bool overlay_active = FpsOverlayController::instance().is_enabled();
+
+    if (!enabled_ && pending < 0 && !overlay_active)
         return;
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -100,54 +106,73 @@ void FpsLimiterController::pace_frame() {
         if (pending == 0) {
             enabled_ = false;
             LOGI("fps limiter disabled on the fly via signal");
-            return;
+        } else {
+            enabled_ = true;
+            target_fps_ = static_cast<uint32_t>(pending);
+            frame_interval_ns_ = 1000000000ULL / target_fps_;
+            last_presentation_ns_ = 0;
+            frame_count_ = 0;
+            last_log_ns_ = 0;
+            LOGI("fps limiter updated on the fly via signal: target %u fps (%llu ns interval)",
+                 target_fps_, static_cast<unsigned long long>(frame_interval_ns_));
         }
-        enabled_ = true;
-        target_fps_ = static_cast<uint32_t>(pending);
-        frame_interval_ns_ = 1000000000ULL / target_fps_;
-        last_presentation_ns_ = 0;
-        frame_count_ = 0;
-        last_log_ns_ = 0;
-        LOGI("fps limiter updated on the fly via signal: target %u fps (%llu ns interval)",
-             target_fps_, static_cast<unsigned long long>(frame_interval_ns_));
     }
-
-    if (!enabled_ || frame_interval_ns_ == 0)
-        return;
 
     uint64_t now_ns = get_monotonic_ns();
     if (last_presentation_ns_ == 0) {
         last_presentation_ns_ = now_ns;
         last_log_ns_ = now_ns;
-        LOGI("pace_frame: initial baseline established (interval=%llu ns, %u fps)",
-             static_cast<unsigned long long>(frame_interval_ns_), target_fps_);
+        fps_window_start_ns_ = now_ns;
+        fps_window_frames_ = 0;
         return;
     }
 
+    uint64_t frame_delta_ns = (now_ns > last_presentation_ns_) ? (now_ns - last_presentation_ns_) : 0;
     // drop duplicate or nested presentation calls within the same frame window
-    uint64_t dedup_threshold_ns = std::min<uint64_t>(3000000ULL, frame_interval_ns_ / 4);
-    if (now_ns >= last_presentation_ns_ && (now_ns - last_presentation_ns_) < dedup_threshold_ns) {
+    if (frame_delta_ns < 1000000ULL) {
         return;
     }
 
-    uint64_t target_ns = last_presentation_ns_ + frame_interval_ns_;
-
-    // detect genuine hitch or stall (> 1 full frame overdue) and reset baseline
-    if (now_ns > target_ns + frame_interval_ns_) {
-        last_presentation_ns_ = now_ns;
-    } else if (now_ns < target_ns) {
-        struct timespec sleep_target;
-        sleep_target.tv_sec = static_cast<time_t>(target_ns / 1000000000ULL);
-        sleep_target.tv_nsec = static_cast<long>(target_ns % 1000000000ULL);
-        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &sleep_target, nullptr);
-        last_presentation_ns_ = target_ns;
+    if (enabled_ && frame_interval_ns_ > 0) {
+        uint64_t target_ns = last_presentation_ns_ + frame_interval_ns_;
+        if (now_ns > target_ns + frame_interval_ns_) {
+            last_presentation_ns_ = now_ns;
+        } else if (now_ns < target_ns) {
+            struct timespec sleep_target;
+            sleep_target.tv_sec = static_cast<time_t>(target_ns / 1000000000ULL);
+            sleep_target.tv_nsec = static_cast<long>(target_ns % 1000000000ULL);
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &sleep_target, nullptr);
+            last_presentation_ns_ = target_ns;
+        } else {
+            last_presentation_ns_ = target_ns;
+        }
     } else {
-        // slight jitter: preserve cadence so subsequent frames maintain target fps
-        last_presentation_ns_ = target_ns;
+        last_presentation_ns_ = now_ns;
     }
 
     frame_count_++;
+    fps_window_frames_++;
     uint64_t current_ns = get_monotonic_ns();
+
+    // update overlay metrics window every 500ms
+    uint64_t window_elapsed_ns = current_ns - fps_window_start_ns_;
+    if (window_elapsed_ns >= 500000000ULL) {
+        double elapsed_sec = static_cast<double>(window_elapsed_ns) / 1e9;
+        current_calculated_fps_ = static_cast<double>(fps_window_frames_) / elapsed_sec;
+        current_frame_time_ms_ = (current_calculated_fps_ > 0.0) ? (1000.0 / current_calculated_fps_) : 0.0;
+        fps_window_frames_ = 0;
+        fps_window_start_ns_ = current_ns;
+    }
+
+    uint32_t effective_target = enabled_ ? target_fps_ : 0;
+    if (current_calculated_fps_ == 0.0 && frame_delta_ns > 0) {
+        double instant_fps = 1000000000.0 / static_cast<double>(frame_delta_ns);
+        double instant_ft = static_cast<double>(frame_delta_ns) / 1e6;
+        FpsOverlayController::instance().on_frame(instant_fps, instant_ft, effective_target);
+    } else {
+        FpsOverlayController::instance().on_frame(current_calculated_fps_, current_frame_time_ms_, effective_target);
+    }
+
     if (current_ns >= last_log_ns_ + 2000000000ULL) {
         double elapsed_sec = static_cast<double>(current_ns - last_log_ns_) / 1e9;
         double actual_fps = static_cast<double>(frame_count_) / elapsed_sec;

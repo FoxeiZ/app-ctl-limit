@@ -61,6 +61,9 @@ add_library(${MODULE_NAME} SHARED
     app/fps_limiter_controller.cpp
     app/graphics_hooks.cpp
     app/app_manager.cpp
+    app/hidden_api.cpp
+    app/template_formatter.cpp
+    app/fps_overlay_controller.cpp
 )
 target_link_libraries(${MODULE_NAME} PRIVATE shadowhook_static cjson_static log EGL vulkan dl)
 strip_and_move(${MODULE_NAME})

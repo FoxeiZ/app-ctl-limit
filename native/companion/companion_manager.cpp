@@ -84,7 +84,7 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
     IpcCheckAppResp resp { };
     if (app_cfg_opt.has_value()) {
         const auto &cfg = app_cfg_opt.value();
-        resp.should_throttle = (cfg.fps_limit.enabled || cfg.affinity.enabled || cfg.cpu_quota.enabled) ? 1 : 0;
+        resp.should_throttle = (cfg.fps_limit.enabled || cfg.affinity.enabled || cfg.cpu_quota.enabled || cfg.overlay.enabled) ? 1 : 0;
         resp.fps_enabled = cfg.fps_limit.enabled ? 1 : 0;
         resp.target_fps = cfg.fps_limit.target_fps;
 
@@ -96,8 +96,21 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
         resp.period_us = cfg.cpu_quota.period_us;
         resp.quota_us = cfg.cpu_quota.quota_us;
 
-        LOGI("matched target app %s: fps=%u, cores=%s, quota=%u",
-             req.package_name, resp.target_fps, resp.affinity_cores, resp.quota_us);
+        resp.overlay_enabled = cfg.overlay.enabled ? 1 : 0;
+        resp.overlay_alignment = static_cast<uint8_t>(cfg.overlay.alignment);
+        resp.overlay_font_size = static_cast<uint8_t>(cfg.overlay.font_size);
+        resp.overlay_text_color = static_cast<uint8_t>(cfg.overlay.text_color);
+        resp.overlay_bg_color = static_cast<uint8_t>(cfg.overlay.bg_color);
+        resp.overlay_border_color = static_cast<uint8_t>(cfg.overlay.border_color);
+        resp.overlay_shadow_color = static_cast<uint8_t>(cfg.overlay.shadow_color);
+        resp.overlay_bg_opacity = cfg.overlay.bg_opacity;
+        resp.overlay_border_opacity = cfg.overlay.border_opacity;
+        resp.overlay_shadow_opacity = cfg.overlay.shadow_opacity;
+        resp.overlay_update_interval_ms = cfg.overlay.update_interval_ms;
+        strncpy(resp.overlay_template, cfg.overlay.custom_template, sizeof(resp.overlay_template) - 1);
+
+        LOGI("matched target app %s: fps=%u, cores=%s, quota=%u, overlay=%d",
+             req.package_name, resp.target_fps, resp.affinity_cores, resp.quota_us, resp.overlay_enabled);
     } else {
         resp.should_throttle = 0;
         LOGD("package %s not in throttler config", req.package_name);

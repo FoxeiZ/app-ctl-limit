@@ -1,6 +1,7 @@
 #include "app_manager.hpp"
 #include "affinity_controller.hpp"
 #include "fps_limiter_controller.hpp"
+#include "fps_overlay_controller.hpp"
 #include "graphics_hooks.hpp"
 
 #include <android/log.h>
@@ -26,6 +27,12 @@ AppManager::AppManager() {
 void AppManager::set_context(zygisk::Api *api, JNIEnv *env) {
     api_ = api;
     env_ = env;
+    if (env) {
+        JavaVM *jvm = nullptr;
+        if (env->GetJavaVM(&jvm) == JNI_OK && jvm) {
+            FpsOverlayController::instance().set_jvm(jvm);
+        }
+    }
 }
 
 static bool read_all(int fd, void *buf, size_t len) {
@@ -92,6 +99,19 @@ bool AppManager::query_companion_config(const char *process_name) {
     active_config_.cpu_quota.period_us = resp.period_us;
     active_config_.cpu_quota.quota_us = resp.quota_us;
 
+    active_config_.overlay.enabled = (resp.overlay_enabled != 0);
+    active_config_.overlay.alignment = static_cast<OverlayAlignment>(resp.overlay_alignment);
+    active_config_.overlay.font_size = static_cast<OverlayFontSize>(resp.overlay_font_size);
+    active_config_.overlay.text_color = static_cast<OverlayColor>(resp.overlay_text_color);
+    active_config_.overlay.bg_color = static_cast<OverlayColor>(resp.overlay_bg_color);
+    active_config_.overlay.border_color = static_cast<OverlayColor>(resp.overlay_border_color);
+    active_config_.overlay.shadow_color = static_cast<OverlayColor>(resp.overlay_shadow_color);
+    active_config_.overlay.bg_opacity = resp.overlay_bg_opacity;
+    active_config_.overlay.border_opacity = resp.overlay_border_opacity;
+    active_config_.overlay.shadow_opacity = resp.overlay_shadow_opacity;
+    active_config_.overlay.update_interval_ms = resp.overlay_update_interval_ms;
+    strncpy(active_config_.overlay.custom_template, resp.overlay_template, sizeof(active_config_.overlay.custom_template) - 1);
+
     return true;
 }
 
@@ -146,6 +166,7 @@ bool AppManager::on_pre_specialize(const char *process_name) {
         sub->init(active_config_);
     }
     FpsLimiterController::instance().init(active_config_);
+    FpsOverlayController::instance().init(active_config_);
 
     // notify root companion while still in pre_specialize where connectCompanion is allowed
     int pid = getpid();
@@ -165,8 +186,9 @@ void AppManager::on_post_specialize() {
         sub->post_specialize();
     }
     FpsLimiterController::instance().post_specialize();
+    FpsOverlayController::instance().post_specialize();
 
-    if (active_config_.fps_limit.enabled) {
+    if (active_config_.fps_limit.enabled || active_config_.overlay.enabled) {
         install_graphics_hooks();
     }
 }
