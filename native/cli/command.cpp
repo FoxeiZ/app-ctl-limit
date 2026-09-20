@@ -1,19 +1,29 @@
 #include "command.hpp"
 
 #include <algorithm>
-#include <cctype>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 
 namespace throttler::cli {
 
-static bool is_option_flag(std::string_view s) {
+static bool is_negative_number(std::string_view s) {
     if (s.size() < 2 || s[0] != '-') {
         return false;
     }
-    // treat negative numbers as values rather than option flags
-    if (std::isdigit(static_cast<unsigned char>(s[1])) ||
-        (s[1] == '.' && s.size() > 2 && std::isdigit(static_cast<unsigned char>(s[2])))) {
+
+    std::string value(s);
+    char *end = nullptr;
+    std::strtod(value.c_str(), &end);
+    return end == value.c_str() + value.size();
+}
+
+static bool looks_like_option(std::string_view s) {
+    if (s.size() < 2 || s[0] != '-') {
+        return false;
+    }
+
+    if (is_negative_number(s)) {
         return false;
     }
     return true;
@@ -56,7 +66,9 @@ void ParsedArgs::set_value(const std::string &flag, const std::string &value) {
 }
 
 Command::Command(std::string name, std::string description, Handler handler)
-    : name_(std::move(name)), description_(std::move(description)), handler_(std::move(handler)) {}
+    : name_(std::move(name))
+    , description_(std::move(description))
+    , handler_(std::move(handler)) { }
 
 Command &Command::add_subcommand(Command subcmd) {
     subcommands_.push_back(std::move(subcmd));
@@ -110,7 +122,8 @@ void Command::print_help(const std::string &parent_path) const {
     }
 
     if (!description_.empty()) {
-        std::cout << "\n" << description_ << "\n";
+        std::cout << "\n"
+                  << description_ << "\n";
     }
 
     if (!subcommands_.empty()) {
@@ -198,7 +211,7 @@ int Command::execute(int argc, char **argv, int arg_idx, const std::string &pare
             continue;
         }
 
-        if (!end_of_options && is_option_flag(arg)) {
+        if (!end_of_options && looks_like_option(arg)) {
             std::string key = arg;
             std::string inline_val;
             bool has_inline = false;
@@ -216,7 +229,16 @@ int Command::execute(int argc, char **argv, int arg_idx, const std::string &pare
                 return 1;
             }
 
+            if (parsed.has(opt->flag)) {
+                std::cerr << "error: option '" << key << "' was specified more than once\n";
+                return 1;
+            }
+
             if (opt->type == OptionType::NONE) {
+                if (has_inline) {
+                    std::cerr << "error: option '" << key << "' does not accept a value\n";
+                    return 1;
+                }
                 parsed.set_value(opt->flag, "true");
                 if (!opt->short_flag.empty()) {
                     parsed.set_value(opt->short_flag, "true");
@@ -225,7 +247,7 @@ int Command::execute(int argc, char **argv, int arg_idx, const std::string &pare
                 std::string val;
                 if (has_inline) {
                     val = inline_val;
-                } else if (i + 1 < argc && !is_option_flag(argv[i + 1])) {
+                } else if (i + 1 < argc && !looks_like_option(argv[i + 1])) {
                     val = argv[++i];
                 } else {
                     std::cerr << "error: option '" << key << "' requires a value\n";
@@ -239,7 +261,7 @@ int Command::execute(int argc, char **argv, int arg_idx, const std::string &pare
                 std::string val = "true";
                 if (has_inline) {
                     val = inline_val;
-                } else if (i + 1 < argc && !is_option_flag(argv[i + 1])) {
+                } else if (i + 1 < argc && !looks_like_option(argv[i + 1])) {
                     val = argv[++i];
                 }
                 parsed.set_value(opt->flag, val);
@@ -248,6 +270,11 @@ int Command::execute(int argc, char **argv, int arg_idx, const std::string &pare
                 }
             }
         } else {
+            if (!parsed.positionals().empty()) {
+                std::cerr << "error: unexpected positional argument '" << arg
+                          << "' for '" << current_path << "'\n";
+                return 1;
+            }
             parsed.add_positional(arg);
         }
     }
