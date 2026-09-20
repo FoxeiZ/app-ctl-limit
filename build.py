@@ -18,6 +18,7 @@ from typing import Any
 MODULE_ID = "zygisk_throttler"
 MODULE_NAME = "Zygisk Throttler"
 VER_NAME = "1.0.0"
+BUILD_TYPE = "debug"
 
 
 def initialize(args: Namespace):
@@ -90,14 +91,14 @@ def exec_out(cmd: Sequence[str]) -> str:
     return content
 
 
-def exec_cmd(cmd: Sequence[str | Path], ignore_error: bool = False, *args: Any, **kwargs: Any):
+def exec_cmd(cmd: Sequence[str], ignore_error: bool = False, *args: Any, **kwargs: Any):
     p = sp.Popen(cmd, *args, **kwargs)
     v = p.wait()
     if not ignore_error and v != 0:
         raise RuntimeError(f"exec return non-zero: {v} {cmd}")
 
 
-def exec_adb_cmd(c: list[str | Path], device: str | None = None, *args: Any, **kwargs: Any):
+def exec_adb_cmd(c: list[str], device: str | None = None, *args: Any, **kwargs: Any):
     cmd = ["adb"]
     if device is not None:
         cmd += ["-s", device]
@@ -105,8 +106,8 @@ def exec_adb_cmd(c: list[str | Path], device: str | None = None, *args: Any, **k
     exec_cmd(cmd, *args, **kwargs)
 
 
-def exec_adb_shell(c: str | Path, device: str | None = None, root: bool = False, *args: Any, **kwargs: Any):
-    cmd: list[str | Path] = ["adb"]
+def exec_adb_shell(c: str, device: str | None = None, root: bool = False, *args: Any, **kwargs: Any):
+    cmd = ["adb"]
     if device is not None:
         cmd += ["-s", device]
     cmd += ["shell"]
@@ -156,9 +157,10 @@ def config(abi: str, plat: str, build_type: str = BUILD_TYPE):
 
 def build_target(target: str, abi: str, plat: str, build_type: str = BUILD_TYPE):
     build_dir = BUILD_DIR / BUILD_DIR_NAME / abi
+    bin_output_dir = BIN_OUTPUT_DIR / abi
     config(abi, plat, build_type=build_type)
-    exec_cmd(["cmake", "--build", build_dir, "--", target, f"-j{os.cpu_count()}"])
-    # TODO: return bin output
+    exec_cmd(["cmake", "--build", str(build_dir), "--", target, f"-j{os.cpu_count()}"])
+    return bin_output_dir / target
 
 
 def build_all(abi: str, plat: str, build_type: str = BUILD_TYPE, force: bool = False):
@@ -170,7 +172,7 @@ def build_all(abi: str, plat: str, build_type: str = BUILD_TYPE, force: bool = F
         shutil.rmtree(UNSTRIPPED_OUTPUT_DIR / abi, ignore_errors=True)
     build_dir = BUILD_DIR / BUILD_DIR_NAME / abi
     config(abi, plat, build_type=build_type)
-    exec_cmd(["cmake", "--build", build_dir, "--", f"-j{os.cpu_count()}"])
+    exec_cmd(["cmake", "--build", str(build_dir), "--", f"-j{os.cpu_count()}"])
 
 
 def get_device_abi(device: str | None = None) -> str:
@@ -191,7 +193,7 @@ def deploy(target: str, device: str | None, abi: str | None, dest: str, build_ty
         raise ValueError(f"device has unsupported abi: {abi}")
     print("** Deploying", abi)
     output = build_target(target, abi, PLATFORM, build_type=build_type)
-    exec_adb_cmd(["push", output, dest], device=device)
+    exec_adb_cmd(["push", str(output), dest], device=device)
     exec_adb_cmd(["shell", f"chmod +x {dest}/{target}"], device=device)
     print(f"Deploy {target} to {dest}/{target}")
 
@@ -531,11 +533,11 @@ def flash(args: Namespace):
     else:
         root = root.lower()
     name = Path(zip_file).name
-    exec_adb_cmd(["push", zip_file, f"/data/local/tmp/{name}"], device=args.device)
+    exec_adb_cmd(["push", str(zip_file), f"/data/local/tmp/{name}"], device=args.device)
     exec_adb_cmd(
         [
             "push",
-            ROOT_DIR / "scripts/install_module.sh",
+            str(ROOT_DIR / "scripts/install_module.sh"),
             "/data/local/tmp/install_module.sh",
         ],
         device=args.device,
