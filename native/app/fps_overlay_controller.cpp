@@ -3,10 +3,10 @@
 #include "hidden_api.hpp"
 #include "thirdparty/cJSON/cJSON.h"
 
-#include <time.h>
+#include <android/log.h>
 #include <fstream>
 #include <sstream>
-#include <android/log.h>
+#include <time.h>
 
 #define TAG "ZygiskThrottlerOverlay"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
@@ -34,7 +34,8 @@ bool FpsOverlayController::init(const AppConfig &config) {
 
 void FpsOverlayController::post_specialize() {
     JNIEnv *env = get_jni_env();
-    if (!env) return;
+    if (!env)
+        return;
 
     exempt_hidden_apis(env);
 }
@@ -59,7 +60,8 @@ void FpsOverlayController::shutdown() {
 
 void FpsOverlayController::set_enabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (enabled_ == enabled) return;
+    if (enabled_ == enabled)
+        return;
     enabled_ = enabled;
 
     if (!enabled_) {
@@ -75,7 +77,8 @@ void FpsOverlayController::set_enabled(bool enabled) {
 }
 
 JNIEnv *FpsOverlayController::get_jni_env() {
-    if (!jvm_) return nullptr;
+    if (!jvm_)
+        return nullptr;
     JNIEnv *env = nullptr;
     jint res = jvm_->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
     if (res == JNI_EDETACHED) {
@@ -87,13 +90,16 @@ JNIEnv *FpsOverlayController::get_jni_env() {
 }
 
 bool FpsOverlayController::load_dex_class(JNIEnv *env) {
-    if (dex_loaded_ && overlay_class_) return true;
+    if (dex_loaded_ && overlay_class_)
+        return true;
 
     jclass bb_cls = env->FindClass("java/nio/ByteBuffer");
-    if (!bb_cls) return false;
+    if (!bb_cls)
+        return false;
     jmethodID alloc_mid = env->GetStaticMethodID(bb_cls, "allocateDirect", "(I)Ljava/nio/ByteBuffer;");
     jobject bb = env->CallStaticObjectMethod(bb_cls, alloc_mid, static_cast<jint>(sizeof(g_fps_overlay_dex)));
-    if (!bb) return false;
+    if (!bb)
+        return false;
 
     void *addr = env->GetDirectBufferAddress(bb);
     if (!addr) {
@@ -129,8 +135,10 @@ bool FpsOverlayController::load_dex_class(JNIEnv *env) {
     jmethodID ctor = env->GetMethodID(dex_loader_cls, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
     jobject dex_loader = env->NewObject(dex_loader_cls, ctor, bb, parent_loader);
     env->DeleteLocalRef(bb);
-    if (parent_loader) env->DeleteLocalRef(parent_loader);
-    if (!dex_loader) return false;
+    if (parent_loader)
+        env->DeleteLocalRef(parent_loader);
+    if (!dex_loader)
+        return false;
 
     jmethodID load_class_mid = env->GetMethodID(dex_loader_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
     jstring cls_name = env->NewStringUTF("throttler.FpsOverlay");
@@ -148,11 +156,25 @@ bool FpsOverlayController::load_dex_class(JNIEnv *env) {
     env->DeleteLocalRef(cls);
 
     configure_mid_ = env->GetStaticMethodID(overlay_class_, "configure",
-        "(Landroid/app/Activity;IIIIIIIII)V");
+                                            "(Landroid/app/Activity;IIIIIIIIIII)V");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        LOGE("failed to get configure method ID in throttler.FpsOverlay");
+    }
+
     update_text_mid_ = env->GetStaticMethodID(overlay_class_, "updateText",
-        "(Landroid/app/Activity;Ljava/lang/String;)V");
+                                              "(Landroid/app/Activity;Ljava/lang/String;)V");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        LOGE("failed to get updateText method ID in throttler.FpsOverlay");
+    }
+
     hide_mid_ = env->GetStaticMethodID(overlay_class_, "hide",
-        "(Landroid/app/Activity;)V");
+                                       "(Landroid/app/Activity;)V");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        LOGE("failed to get hide method ID in throttler.FpsOverlay");
+    }
 
     dex_loaded_ = (configure_mid_ && update_text_mid_ && hide_mid_);
     LOGI("in-memory DEX overlay loaded: success=%d", dex_loaded_ ? 1 : 0);
@@ -161,13 +183,16 @@ bool FpsOverlayController::load_dex_class(JNIEnv *env) {
 
 jobject FpsOverlayController::get_foreground_activity(JNIEnv *env) {
     jclass at_cls = env->FindClass("android/app/ActivityThread");
-    if (!at_cls) return nullptr;
+    if (!at_cls)
+        return nullptr;
 
     jmethodID cat_mid = env->GetStaticMethodID(at_cls, "currentActivityThread", "()Landroid/app/ActivityThread;");
-    if (!cat_mid) return nullptr;
+    if (!cat_mid)
+        return nullptr;
 
     jobject at_obj = env->CallStaticObjectMethod(at_cls, cat_mid);
-    if (!at_obj) return nullptr;
+    if (!at_obj)
+        return nullptr;
 
     jfieldID m_act_fid = env->GetFieldID(at_cls, "mActivities", "Landroid/util/ArrayMap;");
     if (!m_act_fid) {
@@ -177,7 +202,8 @@ jobject FpsOverlayController::get_foreground_activity(JNIEnv *env) {
 
     jobject m_act_map = env->GetObjectField(at_obj, m_act_fid);
     env->DeleteLocalRef(at_obj);
-    if (!m_act_map) return nullptr;
+    if (!m_act_map)
+        return nullptr;
 
     jclass map_cls = env->FindClass("android/util/ArrayMap");
     jmethodID val_mid = env->GetMethodID(map_cls, "values", "()Ljava/util/Collection;");
@@ -188,7 +214,8 @@ jobject FpsOverlayController::get_foreground_activity(JNIEnv *env) {
 
     jobject col = env->CallObjectMethod(m_act_map, val_mid);
     env->DeleteLocalRef(m_act_map);
-    if (!col) return nullptr;
+    if (!col)
+        return nullptr;
 
     jclass col_cls = env->FindClass("java/util/Collection");
     jmethodID to_array_mid = env->GetMethodID(col_cls, "toArray", "()[Ljava/lang/Object;");
@@ -199,14 +226,16 @@ jobject FpsOverlayController::get_foreground_activity(JNIEnv *env) {
 
     jobjectArray records = static_cast<jobjectArray>(env->CallObjectMethod(col, to_array_mid));
     env->DeleteLocalRef(col);
-    if (!records) return nullptr;
+    if (!records)
+        return nullptr;
 
     jsize len = env->GetArrayLength(records);
     jobject fallback_act = nullptr;
 
     for (jsize i = 0; i < len; ++i) {
         jobject rec = env->GetObjectArrayElement(records, i);
-        if (!rec) continue;
+        if (!rec)
+            continue;
 
         jclass rec_cls = env->GetObjectClass(rec);
         jfieldID paused_fid = env->GetFieldID(rec_cls, "paused", "Z");
@@ -219,7 +248,8 @@ jobject FpsOverlayController::get_foreground_activity(JNIEnv *env) {
         if (act) {
             if (!paused) {
                 env->DeleteLocalRef(records);
-                if (fallback_act) env->DeleteLocalRef(fallback_act);
+                if (fallback_act)
+                    env->DeleteLocalRef(fallback_act);
                 return act;
             }
             if (!fallback_act) {
@@ -234,37 +264,43 @@ jobject FpsOverlayController::get_foreground_activity(JNIEnv *env) {
 }
 
 void FpsOverlayController::apply_configuration(JNIEnv *env, jobject activity) {
-    if (!dex_loaded_ || !overlay_class_ || !configure_mid_ || !activity) return;
+    if (!dex_loaded_ || !overlay_class_ || !configure_mid_ || !activity)
+        return;
 
     env->CallStaticVoidMethod(overlay_class_, configure_mid_,
-        activity,
-        static_cast<jint>(config_.alignment),
-        static_cast<jint>(config_.font_size),
-        static_cast<jint>(config_.text_color),
-        static_cast<jint>(config_.bg_color),
-        static_cast<jint>(config_.border_color),
-        static_cast<jint>(config_.shadow_color),
-        static_cast<jint>(config_.bg_opacity),
-        static_cast<jint>(config_.border_opacity),
-        static_cast<jint>(config_.shadow_opacity)
-    );
+                              activity,
+                              static_cast<jint>(config_.alignment),
+                              static_cast<jint>(config_.font_size),
+                              static_cast<jint>(config_.text_color),
+                              static_cast<jint>(config_.bg_color),
+                              static_cast<jint>(config_.border_color),
+                              static_cast<jint>(config_.shadow_color),
+                              static_cast<jint>(config_.bg_opacity),
+                              static_cast<jint>(config_.border_opacity),
+                              static_cast<jint>(config_.shadow_opacity),
+                              static_cast<jint>(config_.offset_x),
+                              static_cast<jint>(config_.offset_y));
 }
 
 void FpsOverlayController::reload_config_if_needed(JNIEnv *env) {
-    if (!pending_reload_.exchange(false, std::memory_order_acq_rel)) return;
+    if (!pending_reload_.exchange(false, std::memory_order_acq_rel))
+        return;
 
     std::string cache_path = "/data/data/" + package_name_ + "/cache/throttler_overlay.json";
     std::ifstream ifs(cache_path);
-    if (!ifs.is_open()) return;
+    if (!ifs.is_open())
+        return;
 
     std::stringstream buffer;
     buffer << ifs.rdbuf();
     std::string json_str = buffer.str();
     cJSON *root = cJSON_Parse(json_str.c_str());
-    if (!root) return;
+    if (!root)
+        return;
 
     cJSON *en = cJSON_GetObjectItem(root, "enabled");
-    if (en) enabled_ = cJSON_IsTrue(en);
+    if (en)
+        enabled_ = cJSON_IsTrue(en);
 
     cJSON *al = cJSON_GetObjectItem(root, "alignment");
     if (al && al->valueint >= 0 && al->valueint <= 3) {
@@ -277,33 +313,49 @@ void FpsOverlayController::reload_config_if_needed(JNIEnv *env) {
     }
 
     cJSON *tc = cJSON_GetObjectItem(root, "text_color");
-    if (tc) config_.text_color = static_cast<OverlayColor>(tc->valueint);
+    if (tc)
+        config_.text_color = static_cast<OverlayColor>(tc->valueint);
 
     cJSON *bg = cJSON_GetObjectItem(root, "bg_color");
-    if (bg) config_.bg_color = static_cast<OverlayColor>(bg->valueint);
+    if (bg)
+        config_.bg_color = static_cast<OverlayColor>(bg->valueint);
 
     cJSON *bd = cJSON_GetObjectItem(root, "border_color");
-    if (bd) config_.border_color = static_cast<OverlayColor>(bd->valueint);
+    if (bd)
+        config_.border_color = static_cast<OverlayColor>(bd->valueint);
 
     cJSON *sh = cJSON_GetObjectItem(root, "shadow_color");
-    if (sh) config_.shadow_color = static_cast<OverlayColor>(sh->valueint);
+    if (sh)
+        config_.shadow_color = static_cast<OverlayColor>(sh->valueint);
 
     cJSON *bg_op = cJSON_GetObjectItem(root, "bg_opacity");
-    if (bg_op) config_.bg_opacity = static_cast<uint8_t>(bg_op->valueint);
+    if (bg_op)
+        config_.bg_opacity = static_cast<uint8_t>(bg_op->valueint);
 
     cJSON *bd_op = cJSON_GetObjectItem(root, "border_opacity");
-    if (bd_op) config_.border_opacity = static_cast<uint8_t>(bd_op->valueint);
+    if (bd_op)
+        config_.border_opacity = static_cast<uint8_t>(bd_op->valueint);
 
     cJSON *sh_op = cJSON_GetObjectItem(root, "shadow_opacity");
-    if (sh_op) config_.shadow_opacity = static_cast<uint8_t>(sh_op->valueint);
+    if (sh_op)
+        config_.shadow_opacity = static_cast<uint8_t>(sh_op->valueint);
 
     cJSON *up = cJSON_GetObjectItem(root, "update_interval_ms");
-    if (up && up->valueint >= 100) config_.update_interval_ms = up->valueint;
+    if (up && up->valueint >= 100)
+        config_.update_interval_ms = up->valueint;
 
     cJSON *tmpl = cJSON_GetObjectItem(root, "template");
     if (tmpl && tmpl->valuestring) {
         strncpy(config_.custom_template, tmpl->valuestring, sizeof(config_.custom_template) - 1);
     }
+
+    cJSON *offset_x = cJSON_GetObjectItem(root, "offset_x");
+    if (offset_x)
+        config_.offset_x = offset_x->valueint;
+
+    cJSON *offset_y = cJSON_GetObjectItem(root, "offset_y");
+    if (offset_y)
+        config_.offset_y = offset_y->valueint;
 
     cJSON_Delete(root);
 
@@ -328,11 +380,13 @@ static inline uint64_t get_time_ns() {
 
 void FpsOverlayController::on_frame(double actual_fps, double frame_time_ms, uint32_t target_fps) {
     JNIEnv *env = get_jni_env();
-    if (!env) return;
+    if (!env)
+        return;
 
     reload_config_if_needed(env);
 
-    if (!enabled_) return;
+    if (!enabled_)
+        return;
 
     uint64_t now_ns = get_time_ns();
     uint64_t min_interval_ns = static_cast<uint64_t>(config_.update_interval_ms) * 1000000ULL;
@@ -341,15 +395,17 @@ void FpsOverlayController::on_frame(double actual_fps, double frame_time_ms, uin
     }
     last_update_ns_ = now_ns;
 
-    if (!load_dex_class(env)) return;
+    if (!load_dex_class(env))
+        return;
 
     jobject activity = get_foreground_activity(env);
-    if (!activity) return;
+    if (!activity)
+        return;
 
     // ensure style configuration applied
     apply_configuration(env, activity);
 
-    FpsMetrics metrics{actual_fps, frame_time_ms, target_fps};
+    FpsMetrics metrics { actual_fps, frame_time_ms, target_fps };
     std::string text = TemplateFormatter::format(config_.custom_template, metrics);
 
     jstring jtext = env->NewStringUTF(text.c_str());

@@ -30,6 +30,8 @@
         "shadow": 50
       },
       "update_interval_ms": 500,
+      "offset_x": 0,
+      "offset_y": 0,
       "template": "%fps% FPS"
     }
   },
@@ -64,6 +66,8 @@
           "shadow": 50
         },
         "update_interval_ms": 500,
+        "offset_x": 0,
+        "offset_y": 0,
         "template": "%fps% FPS"
       }
     },
@@ -97,6 +101,8 @@
           "shadow": 50
         },
         "update_interval_ms": 500,
+        "offset_x": 0,
+        "offset_y": 0,
         "template": "%fps% FPS (%frame_time% ms)"
       }
     }

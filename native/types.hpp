@@ -2,10 +2,10 @@
 #define ZYGISK_THROTTLER_TYPES_HPP
 
 #include <cstdint>
-#include <string>
-#include <unordered_map>
 #include <cstring>
 #include <signal.h>
+#include <string>
+#include <unordered_map>
 
 namespace throttler {
 
@@ -52,10 +52,12 @@ struct OverlayConfig {
     OverlayColor bg_color = OverlayColor::BLACK;
     OverlayColor border_color = OverlayColor::GREEN;
     OverlayColor shadow_color = OverlayColor::BLACK;
-    uint8_t bg_opacity = 60;     // 0-100%
+    uint8_t bg_opacity = 60; // 0-100%
     uint8_t border_opacity = 100; // 0-100%
     uint8_t shadow_opacity = 50; // 0-100%
     uint32_t update_interval_ms = 500; // minimum 100ms
+    int32_t offset_x = 0;
+    int32_t offset_y = 0;
     char custom_template[128] = "%fps% FPS";
 };
 
@@ -66,7 +68,7 @@ struct FpsLimitConfig {
 
 struct AffinityConfig {
     bool enabled = false;
-    char cores_str[32] = {0};
+    char cores_str[32] = { 0 };
     uint64_t mask = 0;
 };
 
@@ -125,6 +127,8 @@ struct IpcCheckAppResp {
     uint8_t overlay_border_opacity;
     uint8_t overlay_shadow_opacity;
     uint32_t overlay_update_interval_ms;
+    int32_t overlay_offset_x;
+    int32_t overlay_offset_y;
     char overlay_template[128];
 };
 

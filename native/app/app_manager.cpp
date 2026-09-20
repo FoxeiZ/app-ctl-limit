@@ -110,6 +110,8 @@ bool AppManager::query_companion_config(const char *process_name) {
     active_config_.overlay.border_opacity = resp.overlay_border_opacity;
     active_config_.overlay.shadow_opacity = resp.overlay_shadow_opacity;
     active_config_.overlay.update_interval_ms = resp.overlay_update_interval_ms;
+    active_config_.overlay.offset_x = resp.overlay_offset_x;
+    active_config_.overlay.offset_y = resp.overlay_offset_y;
     strncpy(active_config_.overlay.custom_template, resp.overlay_template, sizeof(active_config_.overlay.custom_template) - 1);
 
     return true;

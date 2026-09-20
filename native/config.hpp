@@ -35,6 +35,8 @@ public:
     bool remove_app_config(const std::string &package_name);
 
     const ThrottlerConfig &get_config() const { return config_; }
+    const AppConfig &get_defaults() const { return config_.defaults; }
+    void set_defaults(const AppConfig &defaults) { config_.defaults = defaults; }
 
 private:
     ConfigManager() = default;

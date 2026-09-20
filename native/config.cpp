@@ -210,6 +210,12 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
         cJSON *up = cJSON_GetObjectItem(ov, "update_interval_ms");
         cfg.overlay.update_interval_ms = up ? std::max(100, up->valueint) : defaults.overlay.update_interval_ms;
 
+        cJSON *ox = cJSON_GetObjectItem(ov, "offset_x");
+        cfg.overlay.offset_x = ox ? ox->valueint : defaults.overlay.offset_x;
+
+        cJSON *oy = cJSON_GetObjectItem(ov, "offset_y");
+        cfg.overlay.offset_y = oy ? oy->valueint : defaults.overlay.offset_y;
+
         cJSON *tmpl = cJSON_GetObjectItem(ov, "template");
         if (tmpl && tmpl->valuestring) {
             strncpy(cfg.overlay.custom_template, tmpl->valuestring, sizeof(cfg.overlay.custom_template) - 1);
@@ -322,6 +328,8 @@ static cJSON *serialize_subsystems(const AppConfig &cfg) {
     cJSON_AddItemToObject(ov, "opacity", opacity);
 
     cJSON_AddNumberToObject(ov, "update_interval_ms", cfg.overlay.update_interval_ms);
+    cJSON_AddNumberToObject(ov, "offset_x", cfg.overlay.offset_x);
+    cJSON_AddNumberToObject(ov, "offset_y", cfg.overlay.offset_y);
     cJSON_AddStringToObject(ov, "template", cfg.overlay.custom_template);
     cJSON_AddItemToObject(item, "overlay", ov);
 

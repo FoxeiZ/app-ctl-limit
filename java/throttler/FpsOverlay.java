@@ -24,6 +24,8 @@ public class FpsOverlay {
     private static int sBorderColor = 0xFF00E676;
     private static int sBorderWidthPx = 3;
     private static int sShadowColor = 0x80000000;
+    private static int sOffsetX = 0;
+    private static int sOffsetY = 0;
 
     private static int resolveColor(int colorIndex, int opacityPercent) {
         int clampedOpacity = Math.max(0, Math.min(100, opacityPercent));
@@ -62,20 +64,20 @@ public class FpsOverlay {
         switch (sAlignment) {
             case 1: // top-right
                 lp.gravity = Gravity.TOP | Gravity.END;
-                lp.setMargins(0, verticalMargin, horizontalMargin, 0);
+                lp.setMargins(0, verticalMargin + sOffsetY, horizontalMargin + sOffsetX, 0);
                 break;
             case 2: // bottom-left
                 lp.gravity = Gravity.BOTTOM | Gravity.START;
-                lp.setMargins(horizontalMargin, 0, 0, verticalMargin);
+                lp.setMargins(horizontalMargin + sOffsetX, 0, 0, verticalMargin + sOffsetY);
                 break;
             case 3: // bottom-right
                 lp.gravity = Gravity.BOTTOM | Gravity.END;
-                lp.setMargins(0, 0, horizontalMargin, verticalMargin);
+                lp.setMargins(0, 0, horizontalMargin + sOffsetX, verticalMargin + sOffsetY);
                 break;
             case 0: // top-left
             default:
                 lp.gravity = Gravity.TOP | Gravity.START;
-                lp.setMargins(horizontalMargin, verticalMargin, 0, 0);
+                lp.setMargins(horizontalMargin + sOffsetX, verticalMargin + sOffsetY, 0, 0);
                 break;
         }
         return lp;
@@ -113,8 +115,11 @@ public class FpsOverlay {
     public static void configure(final Activity activity, final int alignment, final int fontSizeIndex,
                                  final int textColorIdx, final int bgColorIdx,
                                  final int borderColorIdx, final int shadowColorIdx,
-                                 final int bgOpacity, final int borderOpacity, final int shadowOpacity) {
+                                 final int bgOpacity, final int borderOpacity, final int shadowOpacity,
+                                 final int offsetX, final int offsetY) {
         sAlignment = alignment;
+        sOffsetX = offsetX;
+        sOffsetY = offsetY;
         switch (fontSizeIndex) {
             case 0:
                 sFontSizeSp = 10;

@@ -107,6 +107,8 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
         resp.overlay_border_opacity = cfg.overlay.border_opacity;
         resp.overlay_shadow_opacity = cfg.overlay.shadow_opacity;
         resp.overlay_update_interval_ms = cfg.overlay.update_interval_ms;
+        resp.overlay_offset_x = cfg.overlay.offset_x;
+        resp.overlay_offset_y = cfg.overlay.offset_y;
         strncpy(resp.overlay_template, cfg.overlay.custom_template, sizeof(resp.overlay_template) - 1);
 
         LOGI("matched target app %s: fps=%u, cores=%s, quota=%u, overlay=%d",
