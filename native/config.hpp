@@ -23,6 +23,8 @@ OverlayFontSize str_to_overlay_font_size(const char *str);
 const char *overlay_color_to_str(OverlayColor col);
 OverlayColor str_to_overlay_color(const char *str);
 
+bool get_gpu_preset(const char *preset_name, GpuSpoofConfig &out_cfg);
+
 class ConfigManager {
 public:
     static ConfigManager &instance();

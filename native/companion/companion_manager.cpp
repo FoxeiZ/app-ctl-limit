@@ -1,6 +1,7 @@
 #include "companion_manager.hpp"
 
 #include <android/log.h>
+#include <cstring>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -84,13 +85,15 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
     IpcCheckAppResp resp { };
     if (app_cfg_opt.has_value()) {
         const auto &cfg = app_cfg_opt.value();
-        resp.should_throttle = (cfg.fps_limit.enabled || cfg.affinity.enabled || cfg.cpu_quota.enabled || cfg.overlay.enabled) ? 1 : 0;
+        resp.should_throttle = (cfg.fps_limit.enabled || cfg.affinity.enabled || cfg.cpu_quota.enabled ||
+                                cfg.overlay.enabled || cfg.gpu_spoof.enabled || cfg.resolution.enabled ||
+                                cfg.texture.enabled) ? 1 : 0;
         resp.fps_enabled = cfg.fps_limit.enabled ? 1 : 0;
         resp.target_fps = cfg.fps_limit.target_fps;
 
         resp.affinity_enabled = cfg.affinity.enabled ? 1 : 0;
         resp.affinity_mask = cfg.affinity.mask;
-        strncpy(resp.affinity_cores, cfg.affinity.cores_str, sizeof(resp.affinity_cores) - 1);
+        strlcpy(resp.affinity_cores, cfg.affinity.cores_str, sizeof(resp.affinity_cores));
 
         resp.cgroup_enabled = cfg.cpu_quota.enabled ? 1 : 0;
         resp.period_us = cfg.cpu_quota.period_us;
@@ -109,10 +112,29 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
         resp.overlay_update_interval_ms = cfg.overlay.update_interval_ms;
         resp.overlay_offset_x = cfg.overlay.offset_x;
         resp.overlay_offset_y = cfg.overlay.offset_y;
-        strncpy(resp.overlay_template, cfg.overlay.custom_template, sizeof(resp.overlay_template) - 1);
+        strlcpy(resp.overlay_template, cfg.overlay.custom_template, sizeof(resp.overlay_template));
 
-        LOGI("matched target app %s: fps=%u, cores=%s, quota=%u, overlay=%d",
-             req.package_name, resp.target_fps, resp.affinity_cores, resp.quota_us, resp.overlay_enabled);
+        resp.gpu_spoof_enabled = cfg.gpu_spoof.enabled ? 1 : 0;
+        strlcpy(resp.gpu_vendor, cfg.gpu_spoof.vendor, sizeof(resp.gpu_vendor));
+        strlcpy(resp.gpu_renderer, cfg.gpu_spoof.renderer, sizeof(resp.gpu_renderer));
+        strlcpy(resp.gpu_version, cfg.gpu_spoof.version, sizeof(resp.gpu_version));
+        strlcpy(resp.gpu_extensions, cfg.gpu_spoof.extensions, sizeof(resp.gpu_extensions));
+        strlcpy(resp.device_model, cfg.gpu_spoof.device_model, sizeof(resp.device_model));
+        strlcpy(resp.device_manufacturer, cfg.gpu_spoof.device_manufacturer, sizeof(resp.device_manufacturer));
+
+        resp.resolution_enabled = cfg.resolution.enabled ? 1 : 0;
+        resp.resolution_scale = cfg.resolution.scale;
+        resp.resolution_fixed_width = cfg.resolution.fixed_width;
+        resp.resolution_fixed_height = cfg.resolution.fixed_height;
+
+        resp.texture_enabled = cfg.texture.enabled ? 1 : 0;
+        resp.texture_downscale_factor = cfg.texture.downscale_factor;
+        resp.texture_max_dimension = cfg.texture.max_dimension;
+        resp.texture_force_16bit = cfg.texture.force_16bit ? 1 : 0;
+
+        LOGI("matched target app %s: fps=%u, cores=%s, quota=%u, overlay=%d, gpu_spoof=%d, res_scale=%.2f, tex_ds=%u",
+             req.package_name, resp.target_fps, resp.affinity_cores, resp.quota_us, resp.overlay_enabled,
+             resp.gpu_spoof_enabled, resp.resolution_scale, resp.texture_downscale_factor);
     } else {
         resp.should_throttle = 0;
         LOGD("package %s not in throttler config", req.package_name);
@@ -144,7 +166,7 @@ void CompanionManager::handle_apply_root(int fd, const IpcHeader &hdr) {
     cfg.cpu_quota.period_us = req.period_us;
     cfg.cpu_quota.quota_us = req.quota_us;
     cfg.affinity.enabled = (req.cpuset_enabled != 0);
-    strncpy(cfg.affinity.cores_str, req.cpuset_cores, sizeof(cfg.affinity.cores_str) - 1);
+    strlcpy(cfg.affinity.cores_str, req.cpuset_cores, sizeof(cfg.affinity.cores_str));
 
     bool all_ok = true;
     for (auto &sub : subsystems_) {
@@ -157,7 +179,7 @@ void CompanionManager::handle_apply_root(int fd, const IpcHeader &hdr) {
     IpcApplyRootResp resp { };
     resp.success = all_ok ? 1 : 0;
     if (!all_ok) {
-        strncpy(resp.error_msg, "partial or total root subsystem failure", sizeof(resp.error_msg) - 1);
+        strlcpy(resp.error_msg, "partial or total root subsystem failure", sizeof(resp.error_msg));
     }
 
     IpcHeader resp_hdr { IPC_MAGIC, IPC_VERSION, CMD_APPLY_ROOT, sizeof(resp) };

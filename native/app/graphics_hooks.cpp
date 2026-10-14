@@ -43,7 +43,7 @@ static NativeWindow_queueBufferFn orig_Surface_hook_queueBuffer = nullptr;
 static Surface_queueBufferFn orig_Surface_queueBuffer = nullptr;
 static BufferQueueProducer_queueBufferFn orig_BufferQueueProducer_queueBuffer = nullptr;
 
-static std::atomic<bool> s_has_egl_or_vk{false};
+static std::atomic<bool> s_has_egl_or_vk { false };
 static thread_local bool t_in_presentation = false;
 
 static inline bool is_main_thread() {
@@ -411,7 +411,7 @@ static void hook_surface_symbols(void *gui_handle, void *nw_handle) {
 
 bool install_graphics_hooks() {
     LOGI("installing graphics present hooks via ShadowHook");
-    int init_res = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
+    int init_res = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
     LOGI("shadowhook_init returned %d (%s)", init_res, shadowhook_to_errmsg(init_res));
 
     void *egl_handle = dlopen("libEGL.so", RTLD_NOW);

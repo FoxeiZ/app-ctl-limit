@@ -5,7 +5,8 @@
 namespace throttler {
 
 std::string TemplateFormatter::format(const std::string &tmpl, const FpsMetrics &metrics) {
-    if (tmpl.empty()) return "FPS: --";
+    if (tmpl.empty())
+        return " ";
 
     char fps_buf[32];
     snprintf(fps_buf, sizeof(fps_buf), "%.1f", metrics.fps);

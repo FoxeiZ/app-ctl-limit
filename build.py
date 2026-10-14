@@ -71,8 +71,8 @@ def initialize(args: Namespace):
     ROOT_DIR = Path(__file__).parent.resolve()
     BUILD_DIR = (ROOT_DIR / "my_build").absolute()
     OUTPUT_DIR = (ROOT_DIR / "output").absolute()
-    l = [BUILD_TYPE]
-    BUILD_DIR_NAME = "-".join(l)
+    build_type_list = [BUILD_TYPE]
+    BUILD_DIR_NAME = "-".join(build_type_list)
     NATIVE_OUTPUT_DIR = OUTPUT_DIR / "native" / BUILD_DIR_NAME
     BIN_OUTPUT_DIR = NATIVE_OUTPUT_DIR / "bin"
     LIB_OUTPUT_DIR = NATIVE_OUTPUT_DIR / "lib"

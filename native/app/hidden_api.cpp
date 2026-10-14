@@ -8,7 +8,8 @@
 namespace throttler {
 
 bool exempt_hidden_apis(JNIEnv *env) {
-    if (!env) return false;
+    if (!env)
+        return false;
 
     // meta-reflection: invoke Class.forName and getDeclaredMethod using reflection from BootClassLoader
     jclass class_cls = env->FindClass("java/lang/Class");

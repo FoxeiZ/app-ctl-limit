@@ -1,8 +1,8 @@
 #ifndef ZYGISK_THROTTLER_TEMPLATE_FORMATTER_HPP
 #define ZYGISK_THROTTLER_TEMPLATE_FORMATTER_HPP
 
-#include <string>
 #include <cstdint>
+#include <string>
 
 namespace throttler {
 

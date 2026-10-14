@@ -4,6 +4,7 @@
 #include <fstream>
 #include <sstream>
 #include <cstdio>
+#include <cstring>
 #include <unistd.h>
 #include <algorithm>
 #include <android/log.h>
@@ -139,9 +140,9 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
         cfg.affinity.enabled = en ? cJSON_IsTrue(en) : defaults.affinity.enabled;
         cJSON *cores = cJSON_GetObjectItem(aff, "cores");
         if (cores && cores->valuestring) {
-            strncpy(cfg.affinity.cores_str, cores->valuestring, sizeof(cfg.affinity.cores_str) - 1);
+            strlcpy(cfg.affinity.cores_str, cores->valuestring, sizeof(cfg.affinity.cores_str));
         } else {
-            strncpy(cfg.affinity.cores_str, defaults.affinity.cores_str, sizeof(cfg.affinity.cores_str) - 1);
+            strlcpy(cfg.affinity.cores_str, defaults.affinity.cores_str, sizeof(cfg.affinity.cores_str));
         }
         cfg.affinity.mask = parse_cores_mask(cfg.affinity.cores_str);
     } else {
@@ -218,13 +219,144 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
 
         cJSON *tmpl = cJSON_GetObjectItem(ov, "template");
         if (tmpl && tmpl->valuestring) {
-            strncpy(cfg.overlay.custom_template, tmpl->valuestring, sizeof(cfg.overlay.custom_template) - 1);
+            strlcpy(cfg.overlay.custom_template, tmpl->valuestring, sizeof(cfg.overlay.custom_template));
         } else {
-            strncpy(cfg.overlay.custom_template, defaults.overlay.custom_template, sizeof(cfg.overlay.custom_template) - 1);
+            strlcpy(cfg.overlay.custom_template, defaults.overlay.custom_template, sizeof(cfg.overlay.custom_template));
         }
     } else {
         cfg.overlay = defaults.overlay;
     }
+
+    // gpu spoof
+    cJSON *gpu = cJSON_GetObjectItem(item, "gpu_spoof");
+    if (gpu) {
+        cJSON *en = cJSON_GetObjectItem(gpu, "enabled");
+        cfg.gpu_spoof.enabled = en ? cJSON_IsTrue(en) : defaults.gpu_spoof.enabled;
+
+        cJSON *preset = cJSON_GetObjectItem(gpu, "preset");
+        if (preset && preset->valuestring) {
+            get_gpu_preset(preset->valuestring, cfg.gpu_spoof);
+            if (en) cfg.gpu_spoof.enabled = cJSON_IsTrue(en);
+        }
+
+        cJSON *vendor = cJSON_GetObjectItem(gpu, "vendor");
+        if (vendor && vendor->valuestring) {
+            strlcpy(cfg.gpu_spoof.vendor, vendor->valuestring, sizeof(cfg.gpu_spoof.vendor));
+        } else if (!preset) {
+            strlcpy(cfg.gpu_spoof.vendor, defaults.gpu_spoof.vendor, sizeof(cfg.gpu_spoof.vendor));
+        }
+
+        cJSON *renderer = cJSON_GetObjectItem(gpu, "renderer");
+        if (renderer && renderer->valuestring) {
+            strlcpy(cfg.gpu_spoof.renderer, renderer->valuestring, sizeof(cfg.gpu_spoof.renderer));
+        } else if (!preset) {
+            strlcpy(cfg.gpu_spoof.renderer, defaults.gpu_spoof.renderer, sizeof(cfg.gpu_spoof.renderer));
+        }
+
+        cJSON *ver = cJSON_GetObjectItem(gpu, "version");
+        if (ver && ver->valuestring) {
+            strlcpy(cfg.gpu_spoof.version, ver->valuestring, sizeof(cfg.gpu_spoof.version));
+        } else if (!preset) {
+            strlcpy(cfg.gpu_spoof.version, defaults.gpu_spoof.version, sizeof(cfg.gpu_spoof.version));
+        }
+
+        cJSON *ext = cJSON_GetObjectItem(gpu, "extensions");
+        if (ext && ext->valuestring) {
+            strlcpy(cfg.gpu_spoof.extensions, ext->valuestring, sizeof(cfg.gpu_spoof.extensions));
+        } else if (!preset) {
+            strlcpy(cfg.gpu_spoof.extensions, defaults.gpu_spoof.extensions, sizeof(cfg.gpu_spoof.extensions));
+        }
+
+        cJSON *model = cJSON_GetObjectItem(gpu, "device_model");
+        if (model && model->valuestring) {
+            strlcpy(cfg.gpu_spoof.device_model, model->valuestring, sizeof(cfg.gpu_spoof.device_model));
+        } else if (!preset) {
+            strlcpy(cfg.gpu_spoof.device_model, defaults.gpu_spoof.device_model, sizeof(cfg.gpu_spoof.device_model));
+        }
+
+        cJSON *mfg = cJSON_GetObjectItem(gpu, "device_manufacturer");
+        if (mfg && mfg->valuestring) {
+            strlcpy(cfg.gpu_spoof.device_manufacturer, mfg->valuestring, sizeof(cfg.gpu_spoof.device_manufacturer));
+        } else if (!preset) {
+            strlcpy(cfg.gpu_spoof.device_manufacturer, defaults.gpu_spoof.device_manufacturer, sizeof(cfg.gpu_spoof.device_manufacturer));
+        }
+    } else {
+        cfg.gpu_spoof = defaults.gpu_spoof;
+    }
+
+    // resolution
+    cJSON *res = cJSON_GetObjectItem(item, "resolution");
+    if (res) {
+        cJSON *en = cJSON_GetObjectItem(res, "enabled");
+        cfg.resolution.enabled = en ? cJSON_IsTrue(en) : defaults.resolution.enabled;
+        cJSON *scale = cJSON_GetObjectItem(res, "scale");
+        cfg.resolution.scale = scale ? static_cast<float>(scale->valuedouble) : defaults.resolution.scale;
+        cJSON *fw = cJSON_GetObjectItem(res, "fixed_width");
+        cfg.resolution.fixed_width = fw ? fw->valueint : defaults.resolution.fixed_width;
+        cJSON *fh = cJSON_GetObjectItem(res, "fixed_height");
+        cfg.resolution.fixed_height = fh ? fh->valueint : defaults.resolution.fixed_height;
+    } else {
+        cfg.resolution = defaults.resolution;
+    }
+
+    // texture
+    cJSON *tex = cJSON_GetObjectItem(item, "texture");
+    if (tex) {
+        cJSON *en = cJSON_GetObjectItem(tex, "enabled");
+        cfg.texture.enabled = en ? cJSON_IsTrue(en) : defaults.texture.enabled;
+        cJSON *ds = cJSON_GetObjectItem(tex, "downscale_factor");
+        cfg.texture.downscale_factor = ds ? static_cast<uint8_t>(ds->valueint) : defaults.texture.downscale_factor;
+        cJSON *max_dim = cJSON_GetObjectItem(tex, "max_dimension");
+        cfg.texture.max_dimension = max_dim ? static_cast<uint32_t>(max_dim->valueint) : defaults.texture.max_dimension;
+        cJSON *f16 = cJSON_GetObjectItem(tex, "force_16bit");
+        cfg.texture.force_16bit = f16 ? cJSON_IsTrue(f16) : defaults.texture.force_16bit;
+    } else {
+        cfg.texture = defaults.texture;
+    }
+}
+
+bool get_gpu_preset(const char *preset_name, GpuSpoofConfig &out_cfg) {
+    if (!preset_name) return false;
+    std::string name = preset_name;
+    std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+
+    if (name == "adreno-750" || name == "adreno750" || name == "sd8gen3") {
+        out_cfg.enabled = true;
+        strlcpy(out_cfg.vendor, "Qualcomm", sizeof(out_cfg.vendor));
+        strlcpy(out_cfg.renderer, "Adreno (TM) 750", sizeof(out_cfg.renderer));
+        strlcpy(out_cfg.version, "OpenGL ES 3.2 V@0615.0", sizeof(out_cfg.version));
+        strlcpy(out_cfg.device_model, "SM-S928B", sizeof(out_cfg.device_model));
+        strlcpy(out_cfg.device_manufacturer, "samsung", sizeof(out_cfg.device_manufacturer));
+        return true;
+    }
+    if (name == "mali-g715" || name == "malig715" || name == "dimensity9200") {
+        out_cfg.enabled = true;
+        strlcpy(out_cfg.vendor, "ARM", sizeof(out_cfg.vendor));
+        strlcpy(out_cfg.renderer, "Mali-G715 Immortalis MC11", sizeof(out_cfg.renderer));
+        strlcpy(out_cfg.version, "OpenGL ES 3.2 v1.r38p0", sizeof(out_cfg.version));
+        strlcpy(out_cfg.device_model, "V2241A", sizeof(out_cfg.device_model));
+        strlcpy(out_cfg.device_manufacturer, "vivo", sizeof(out_cfg.device_manufacturer));
+        return true;
+    }
+    if (name == "apple-a16" || name == "applea16" || name == "iphone14pro") {
+        out_cfg.enabled = true;
+        strlcpy(out_cfg.vendor, "Apple", sizeof(out_cfg.vendor));
+        strlcpy(out_cfg.renderer, "Apple A16 GPU", sizeof(out_cfg.renderer));
+        strlcpy(out_cfg.version, "OpenGL ES 3.0", sizeof(out_cfg.version));
+        strlcpy(out_cfg.device_model, "iPhone15,2", sizeof(out_cfg.device_model));
+        strlcpy(out_cfg.device_manufacturer, "Apple", sizeof(out_cfg.device_manufacturer));
+        return true;
+    }
+    if (name == "adreno-660" || name == "adreno660" || name == "sd888") {
+        out_cfg.enabled = true;
+        strlcpy(out_cfg.vendor, "Qualcomm", sizeof(out_cfg.vendor));
+        strlcpy(out_cfg.renderer, "Adreno (TM) 660", sizeof(out_cfg.renderer));
+        strlcpy(out_cfg.version, "OpenGL ES 3.2 V@0502.0", sizeof(out_cfg.version));
+        strlcpy(out_cfg.device_model, "SM-G998B", sizeof(out_cfg.device_model));
+        strlcpy(out_cfg.device_manufacturer, "samsung", sizeof(out_cfg.device_manufacturer));
+        return true;
+    }
+    return false;
 }
 
 bool ConfigManager::load_from_file(const std::string &path, bool force) {
@@ -258,7 +390,7 @@ bool ConfigManager::load_from_file(const std::string &path, bool force) {
     // parse defaults
     AppConfig base_defaults;
     base_defaults.fps_limit = {false, 60};
-    strncpy(base_defaults.affinity.cores_str, "0-3", sizeof(base_defaults.affinity.cores_str));
+    strlcpy(base_defaults.affinity.cores_str, "0-3", sizeof(base_defaults.affinity.cores_str));
     base_defaults.affinity.mask = parse_cores_mask("0-3");
     base_defaults.affinity.enabled = false;
     base_defaults.cpu_quota = {false, 100, 100000, 100000};
@@ -332,6 +464,30 @@ static cJSON *serialize_subsystems(const AppConfig &cfg) {
     cJSON_AddNumberToObject(ov, "offset_y", cfg.overlay.offset_y);
     cJSON_AddStringToObject(ov, "template", cfg.overlay.custom_template);
     cJSON_AddItemToObject(item, "overlay", ov);
+
+    cJSON *gpu = cJSON_CreateObject();
+    cJSON_AddBoolToObject(gpu, "enabled", cfg.gpu_spoof.enabled);
+    cJSON_AddStringToObject(gpu, "vendor", cfg.gpu_spoof.vendor);
+    cJSON_AddStringToObject(gpu, "renderer", cfg.gpu_spoof.renderer);
+    cJSON_AddStringToObject(gpu, "version", cfg.gpu_spoof.version);
+    cJSON_AddStringToObject(gpu, "extensions", cfg.gpu_spoof.extensions);
+    cJSON_AddStringToObject(gpu, "device_model", cfg.gpu_spoof.device_model);
+    cJSON_AddStringToObject(gpu, "device_manufacturer", cfg.gpu_spoof.device_manufacturer);
+    cJSON_AddItemToObject(item, "gpu_spoof", gpu);
+
+    cJSON *res = cJSON_CreateObject();
+    cJSON_AddBoolToObject(res, "enabled", cfg.resolution.enabled);
+    cJSON_AddNumberToObject(res, "scale", cfg.resolution.scale);
+    cJSON_AddNumberToObject(res, "fixed_width", cfg.resolution.fixed_width);
+    cJSON_AddNumberToObject(res, "fixed_height", cfg.resolution.fixed_height);
+    cJSON_AddItemToObject(item, "resolution", res);
+
+    cJSON *tex = cJSON_CreateObject();
+    cJSON_AddBoolToObject(tex, "enabled", cfg.texture.enabled);
+    cJSON_AddNumberToObject(tex, "downscale_factor", cfg.texture.downscale_factor);
+    cJSON_AddNumberToObject(tex, "max_dimension", cfg.texture.max_dimension);
+    cJSON_AddBoolToObject(tex, "force_16bit", cfg.texture.force_16bit);
+    cJSON_AddItemToObject(item, "texture", tex);
 
     return item;
 }

@@ -5,7 +5,6 @@
 #include "../types.hpp"
 #include "../zygisk.hpp"
 #include <memory>
-#include <string>
 #include <vector>
 
 namespace throttler {

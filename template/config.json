@@ -33,6 +33,28 @@
       "offset_x": 0,
       "offset_y": 0,
       "template": "%fps% FPS"
+    },
+    "gpu_spoof": {
+      "enabled": false,
+      "preset": "adreno-750",
+      "vendor": "Qualcomm",
+      "renderer": "Adreno (TM) 750",
+      "version": "OpenGL ES 3.2 V@0615.0",
+      "extensions": "",
+      "device_model": "SM-S928B",
+      "device_manufacturer": "samsung"
+    },
+    "resolution": {
+      "enabled": false,
+      "scale": 1.0,
+      "fixed_width": 0,
+      "fixed_height": 0
+    },
+    "texture": {
+      "enabled": false,
+      "downscale_factor": 1,
+      "max_dimension": 0,
+      "force_16bit": false
     }
   },
   "apps": {

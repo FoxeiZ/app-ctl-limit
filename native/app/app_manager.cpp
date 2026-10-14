@@ -2,9 +2,15 @@
 #include "affinity_controller.hpp"
 #include "fps_limiter_controller.hpp"
 #include "fps_overlay_controller.hpp"
+#include "gpu_spoof_controller.hpp"
 #include "graphics_hooks.hpp"
+#include "resolution_controller.hpp"
+#include "texture_controller.hpp"
+#include <shadowhook.h>
 
 #include <android/log.h>
+#include <cstring>
+#include <string>
 #include <unistd.h>
 
 #define TAG "ZygiskThrottlerApp"
@@ -68,7 +74,7 @@ bool AppManager::query_companion_config(const char *process_name) {
 
     IpcHeader hdr { IPC_MAGIC, IPC_VERSION, CMD_CHECK_APP, sizeof(IpcCheckAppReq) };
     IpcCheckAppReq req { };
-    strncpy(req.package_name, process_name, sizeof(req.package_name) - 1);
+    strlcpy(req.package_name, process_name, sizeof(req.package_name));
 
     if (!write_all(fd, &hdr, sizeof(hdr)) || !write_all(fd, &req, sizeof(req))) {
         close(fd);
@@ -93,7 +99,7 @@ bool AppManager::query_companion_config(const char *process_name) {
 
     active_config_.affinity.enabled = (resp.affinity_enabled != 0);
     active_config_.affinity.mask = resp.affinity_mask;
-    strncpy(active_config_.affinity.cores_str, resp.affinity_cores, sizeof(active_config_.affinity.cores_str) - 1);
+    strlcpy(active_config_.affinity.cores_str, resp.affinity_cores, sizeof(active_config_.affinity.cores_str));
 
     active_config_.cpu_quota.enabled = (resp.cgroup_enabled != 0);
     active_config_.cpu_quota.period_us = resp.period_us;
@@ -112,7 +118,25 @@ bool AppManager::query_companion_config(const char *process_name) {
     active_config_.overlay.update_interval_ms = resp.overlay_update_interval_ms;
     active_config_.overlay.offset_x = resp.overlay_offset_x;
     active_config_.overlay.offset_y = resp.overlay_offset_y;
-    strncpy(active_config_.overlay.custom_template, resp.overlay_template, sizeof(active_config_.overlay.custom_template) - 1);
+    strlcpy(active_config_.overlay.custom_template, resp.overlay_template, sizeof(active_config_.overlay.custom_template));
+
+    active_config_.gpu_spoof.enabled = (resp.gpu_spoof_enabled != 0);
+    strlcpy(active_config_.gpu_spoof.vendor, resp.gpu_vendor, sizeof(active_config_.gpu_spoof.vendor));
+    strlcpy(active_config_.gpu_spoof.renderer, resp.gpu_renderer, sizeof(active_config_.gpu_spoof.renderer));
+    strlcpy(active_config_.gpu_spoof.version, resp.gpu_version, sizeof(active_config_.gpu_spoof.version));
+    strlcpy(active_config_.gpu_spoof.extensions, resp.gpu_extensions, sizeof(active_config_.gpu_spoof.extensions));
+    strlcpy(active_config_.gpu_spoof.device_model, resp.device_model, sizeof(active_config_.gpu_spoof.device_model));
+    strlcpy(active_config_.gpu_spoof.device_manufacturer, resp.device_manufacturer, sizeof(active_config_.gpu_spoof.device_manufacturer));
+
+    active_config_.resolution.enabled = (resp.resolution_enabled != 0);
+    active_config_.resolution.scale = resp.resolution_scale;
+    active_config_.resolution.fixed_width = resp.resolution_fixed_width;
+    active_config_.resolution.fixed_height = resp.resolution_fixed_height;
+
+    active_config_.texture.enabled = (resp.texture_enabled != 0);
+    active_config_.texture.downscale_factor = resp.texture_downscale_factor;
+    active_config_.texture.max_dimension = resp.texture_max_dimension;
+    active_config_.texture.force_16bit = (resp.texture_force_16bit != 0);
 
     return true;
 }
@@ -127,12 +151,12 @@ bool AppManager::notify_companion_pid(int pid) {
     IpcHeader hdr { IPC_MAGIC, IPC_VERSION, CMD_APPLY_ROOT, sizeof(IpcApplyRootReq) };
     IpcApplyRootReq req { };
     req.pid = pid;
-    strncpy(req.package_name, active_config_.package_name.c_str(), sizeof(req.package_name) - 1);
+    strlcpy(req.package_name, active_config_.package_name.c_str(), sizeof(req.package_name));
     req.cgroup_enabled = active_config_.cpu_quota.enabled ? 1 : 0;
     req.period_us = active_config_.cpu_quota.period_us;
     req.quota_us = active_config_.cpu_quota.quota_us;
     req.cpuset_enabled = active_config_.affinity.enabled ? 1 : 0;
-    strncpy(req.cpuset_cores, active_config_.affinity.cores_str, sizeof(req.cpuset_cores) - 1);
+    strlcpy(req.cpuset_cores, active_config_.affinity.cores_str, sizeof(req.cpuset_cores));
 
     if (!write_all(fd, &hdr, sizeof(hdr)) || !write_all(fd, &req, sizeof(req))) {
         close(fd);
@@ -169,6 +193,9 @@ bool AppManager::on_pre_specialize(const char *process_name) {
     }
     FpsLimiterController::instance().init(active_config_);
     FpsOverlayController::instance().init(active_config_);
+    GpuSpoofController::instance().init(active_config_);
+    ResolutionController::instance().init(active_config_);
+    TextureController::instance().init(active_config_);
 
     // notify root companion while still in pre_specialize where connectCompanion is allowed
     int pid = getpid();
@@ -184,11 +211,16 @@ void AppManager::on_post_specialize() {
     int pid = getpid();
     LOGI("running post_specialize for pid %d (%s)", pid, active_config_.package_name.c_str());
 
+    shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
+
     for (auto &sub : subsystems_) {
         sub->post_specialize();
     }
     FpsLimiterController::instance().post_specialize();
     FpsOverlayController::instance().post_specialize();
+    GpuSpoofController::instance().post_specialize();
+    ResolutionController::instance().post_specialize();
+    TextureController::instance().post_specialize();
 
     if (active_config_.fps_limit.enabled || active_config_.overlay.enabled) {
         install_graphics_hooks();

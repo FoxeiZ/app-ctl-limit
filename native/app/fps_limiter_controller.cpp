@@ -1,6 +1,7 @@
 #include "fps_limiter_controller.hpp"
-#include "fps_overlay_controller.hpp"
 #include "../types.hpp"
+#include "fps_overlay_controller.hpp"
+#include "resolution_controller.hpp"
 
 #include <android/log.h>
 #include <atomic>
@@ -23,6 +24,7 @@ static void fps_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     if (info && info->si_code == SI_QUEUE) {
         s_pending_fps.store(info->si_value.sival_int, std::memory_order_release);
         FpsOverlayController::instance().schedule_reload();
+        ResolutionController::instance().schedule_reload();
     } else if (s_old_sa.sa_sigaction) {
         s_old_sa.sa_sigaction(sig, info, ucontext);
     } else if (s_old_sa.sa_handler && s_old_sa.sa_handler != SIG_DFL && s_old_sa.sa_handler != SIG_IGN) {
@@ -96,8 +98,10 @@ static inline uint64_t get_monotonic_ns() {
 void FpsLimiterController::pace_frame() {
     int32_t pending = s_pending_fps.exchange(-1, std::memory_order_acq_rel);
     bool overlay_active = FpsOverlayController::instance().is_enabled();
+    bool res_active = ResolutionController::instance().is_enabled();
+    bool has_pending = (pending >= 0) || FpsOverlayController::instance().has_pending_reload() || ResolutionController::instance().has_pending_reload();
 
-    if (!enabled_ && pending < 0 && !overlay_active)
+    if (!enabled_ && !has_pending && !overlay_active && !res_active)
         return;
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -172,6 +176,7 @@ void FpsLimiterController::pace_frame() {
     } else {
         FpsOverlayController::instance().on_frame(current_calculated_fps_, current_frame_time_ms_, effective_target);
     }
+    ResolutionController::instance().on_frame();
 
     if (current_ns >= last_log_ns_ + 2000000000ULL) {
         double elapsed_sec = static_cast<double>(current_ns - last_log_ns_) / 1e9;

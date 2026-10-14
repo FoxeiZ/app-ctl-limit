@@ -15,7 +15,7 @@ inline int get_fps_signal() {
 }
 
 constexpr uint32_t IPC_MAGIC = 0x5A594754; // zygt
-constexpr uint16_t IPC_VERSION = 2;
+constexpr uint16_t IPC_VERSION = 3;
 
 enum IpcCommand : uint16_t {
     CMD_CHECK_APP = 1,
@@ -79,12 +79,39 @@ struct CpuQuotaConfig {
     uint32_t quota_us = 100000;
 };
 
+struct GpuSpoofConfig {
+    bool enabled = false;
+    char vendor[64] = { 0 };
+    char renderer[128] = { 0 };
+    char version[64] = { 0 };
+    char extensions[256] = { 0 };
+    char device_model[64] = { 0 };
+    char device_manufacturer[64] = { 0 };
+};
+
+struct ResolutionConfig {
+    bool enabled = false;
+    float scale = 1.0f;
+    int32_t fixed_width = 0;
+    int32_t fixed_height = 0;
+};
+
+struct TextureConfig {
+    bool enabled = false;
+    uint8_t downscale_factor = 1;
+    uint32_t max_dimension = 0;
+    bool force_16bit = false;
+};
+
 struct AppConfig {
     std::string package_name;
     FpsLimitConfig fps_limit;
     AffinityConfig affinity;
     CpuQuotaConfig cpu_quota;
     OverlayConfig overlay;
+    GpuSpoofConfig gpu_spoof;
+    ResolutionConfig resolution;
+    TextureConfig texture;
 };
 
 struct ThrottlerConfig {
@@ -130,6 +157,21 @@ struct IpcCheckAppResp {
     int32_t overlay_offset_x;
     int32_t overlay_offset_y;
     char overlay_template[128];
+    uint8_t gpu_spoof_enabled;
+    char gpu_vendor[64];
+    char gpu_renderer[128];
+    char gpu_version[64];
+    char gpu_extensions[256];
+    char device_model[64];
+    char device_manufacturer[64];
+    uint8_t resolution_enabled;
+    float resolution_scale;
+    int32_t resolution_fixed_width;
+    int32_t resolution_fixed_height;
+    uint8_t texture_enabled;
+    uint8_t texture_downscale_factor;
+    uint32_t texture_max_dimension;
+    uint8_t texture_force_16bit;
 };
 
 struct IpcApplyRootReq {

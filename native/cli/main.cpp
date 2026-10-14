@@ -80,7 +80,7 @@ static void reset_threads_affinity(int pid) {
     apply_threads_affinity(pid, &all_cpus);
 }
 
-static void sync_overlay_cache_file(const std::string &pkg, const OverlayConfig &overlay) {
+static void sync_overlay_cache_file(const std::string &pkg, const OverlayConfig &overlay, const ResolutionConfig *resolution = nullptr) {
     std::string cache_dir = "/data/data/" + pkg + "/cache";
     struct stat st;
     if (stat(cache_dir.c_str(), &st) != 0) {
@@ -102,6 +102,15 @@ static void sync_overlay_cache_file(const std::string &pkg, const OverlayConfig 
     cJSON_AddNumberToObject(root, "offset_x", overlay.offset_x);
     cJSON_AddNumberToObject(root, "offset_y", overlay.offset_y);
     cJSON_AddStringToObject(root, "template", overlay.custom_template);
+
+    if (resolution) {
+        cJSON *res_obj = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res_obj, "enabled", resolution->enabled);
+        cJSON_AddNumberToObject(res_obj, "scale", resolution->scale);
+        cJSON_AddNumberToObject(res_obj, "fixed_width", resolution->fixed_width);
+        cJSON_AddNumberToObject(res_obj, "fixed_height", resolution->fixed_height);
+        cJSON_AddItemToObject(root, "resolution", res_obj);
+    }
 
     char *json_txt = cJSON_Print(root);
     if (!json_txt) {
@@ -127,7 +136,7 @@ static void sync_overlay_cache_file(const std::string &pkg, const OverlayConfig 
 }
 
 static void apply_live_updates(const std::string &pkg, const AppConfig &cfg) {
-    sync_overlay_cache_file(pkg, cfg.overlay);
+    sync_overlay_cache_file(pkg, cfg.overlay, &cfg.resolution);
 
     std::vector<int> pids = find_running_pids(pkg);
     if (pids.empty()) {
@@ -205,24 +214,34 @@ static int handle_list(const ParsedArgs &) {
 
     const auto &cfg = mgr.get_config();
     std::cout << "Total of " << cfg.apps.size() << " app(s) configured\n";
-    std::cout << std::left << std::setw(30) << "PACKAGE" << std::setw(10) << "FPS"
-              << std::setw(12) << "CORES" << std::setw(12) << "QUOTA (%)"
-              << std::setw(12) << "QUOTA (us)" << std::setw(10) << "OVERLAY" << "\n";
-    std::cout << std::string(88, '-') << "\n";
+    std::cout << std::left << std::setw(28) << "PACKAGE" << std::setw(8) << "FPS"
+              << std::setw(8) << "CORES" << std::setw(8) << "QUOTA"
+              << std::setw(8) << "HUD" << std::setw(16) << "GPU SPOOF"
+              << std::setw(10) << "RES SCALE" << std::setw(10) << "TEXTURE" << "\n";
+    std::cout << std::string(98, '-') << "\n";
 
     for (const auto &pair : cfg.apps) {
         const auto &app = pair.second;
-        std::string fps_str = app.fps_limit.enabled ? std::to_string(app.fps_limit.target_fps) : "disabled";
-        std::string cores_str = app.affinity.enabled ? app.affinity.cores_str : "disabled";
+        std::string fps_str = app.fps_limit.enabled ? std::to_string(app.fps_limit.target_fps) : "-";
+        std::string cores_str = app.affinity.enabled ? app.affinity.cores_str : "-";
         std::string quota_str = app.cpu_quota.enabled
             ? std::to_string(app.cpu_quota.utilization_percent) + "%"
-            : "disabled";
-        std::string us_str = app.cpu_quota.enabled ? std::to_string(app.cpu_quota.quota_us) : "-";
-        std::string ov_str = app.overlay.enabled ? "enabled" : "disabled";
+            : "-";
+        std::string ov_str = app.overlay.enabled ? "on" : "off";
+        std::string gpu_str = app.gpu_spoof.enabled
+            ? (app.gpu_spoof.renderer[0] ? app.gpu_spoof.renderer : "on")
+            : "off";
+        std::string res_str = app.resolution.enabled
+            ? (std::to_string(app.resolution.scale).substr(0, 4) + "x")
+            : "off";
+        std::string tex_str = app.texture.enabled
+            ? (std::to_string(app.texture.downscale_factor) + "x" + (app.texture.force_16bit ? " (16b)" : ""))
+            : "off";
 
-        std::cout << std::left << std::setw(30) << app.package_name << std::setw(10)
-                  << fps_str << std::setw(12) << cores_str << std::setw(12)
-                  << quota_str << std::setw(12) << us_str << std::setw(10) << ov_str << "\n";
+        std::cout << std::left << std::setw(28) << app.package_name << std::setw(8)
+                  << fps_str << std::setw(8) << cores_str << std::setw(8)
+                  << quota_str << std::setw(8) << ov_str << std::setw(16)
+                  << gpu_str << std::setw(10) << res_str << std::setw(10) << tex_str << "\n";
     }
     return 0;
 }
@@ -326,6 +345,30 @@ static void print_full_config(const std::string &target_label, const AppConfig &
               << ", shadow: " << static_cast<int>(app.overlay.shadow_opacity) << "%\n"
               << "    Interval:  " << app.overlay.update_interval_ms << " ms\n"
               << "    Template:  \"" << app.overlay.custom_template << "\"\n";
+    std::cout << "  GPU Spoof:   "
+              << (app.gpu_spoof.enabled ? "enabled" : "disabled") << "\n";
+    if (app.gpu_spoof.enabled) {
+        std::cout << "    Vendor:       " << app.gpu_spoof.vendor << "\n"
+                  << "    Renderer:     " << app.gpu_spoof.renderer << "\n"
+                  << "    Version:      " << app.gpu_spoof.version << "\n"
+                  << "    Model:        " << app.gpu_spoof.device_model << "\n"
+                  << "    Manufacturer: " << app.gpu_spoof.device_manufacturer << "\n";
+    }
+    std::cout << "  Resolution:  "
+              << (app.resolution.enabled ? "enabled" : "disabled") << "\n";
+    if (app.resolution.enabled) {
+        std::cout << "    Scale:        " << app.resolution.scale << "\n";
+        if (app.resolution.fixed_width > 0 && app.resolution.fixed_height > 0) {
+            std::cout << "    Fixed Size:   " << app.resolution.fixed_width << "x" << app.resolution.fixed_height << "\n";
+        }
+    }
+    std::cout << "  Texture:     "
+              << (app.texture.enabled ? "enabled" : "disabled") << "\n";
+    if (app.texture.enabled) {
+        std::cout << "    Downscale:    " << static_cast<int>(app.texture.downscale_factor) << "x\n"
+                  << "    Max Size:     " << (app.texture.max_dimension > 0 ? std::to_string(app.texture.max_dimension) + " px" : "unlimited") << "\n"
+                  << "    Force 16-bit: " << (app.texture.force_16bit ? "yes" : "no") << "\n";
+    }
 }
 
 static int handle_get_root(const ParsedArgs &args) {
@@ -576,8 +619,7 @@ static int handle_set_overlay(const ParsedArgs &args) {
     }
     if (args.has("--template")) {
         std::string tmpl = args.get_or("--template", "%fps% FPS");
-        strncpy(cfg.overlay.custom_template, tmpl.c_str(), sizeof(cfg.overlay.custom_template) - 1);
-        cfg.overlay.custom_template[sizeof(cfg.overlay.custom_template) - 1] = '\0';
+        strlcpy(cfg.overlay.custom_template, tmpl.c_str(), sizeof(cfg.overlay.custom_template));
     }
 
     if (is_app) {
@@ -689,13 +731,13 @@ static int handle_set_cpu(const ParsedArgs &args) {
         cfg.affinity.enabled = true;
         std::string val = args.get_or("--enable", "");
         if (!val.empty() && val != "true") {
-            strncpy(cfg.affinity.cores_str, val.c_str(), sizeof(cfg.affinity.cores_str) - 1);
+            strlcpy(cfg.affinity.cores_str, val.c_str(), sizeof(cfg.affinity.cores_str));
             cfg.affinity.mask = parse_cores_mask(cfg.affinity.cores_str);
         }
     }
     if (args.has("--cores")) {
         std::string cores = args.get_or("--cores", "0-3");
-        strncpy(cfg.affinity.cores_str, cores.c_str(), sizeof(cfg.affinity.cores_str) - 1);
+        strlcpy(cfg.affinity.cores_str, cores.c_str(), sizeof(cfg.affinity.cores_str));
         cfg.affinity.mask = parse_cores_mask(cfg.affinity.cores_str);
         cfg.affinity.enabled = true;
     }
@@ -722,6 +764,308 @@ static int handle_set_cpu(const ParsedArgs &args) {
         mgr.set_defaults(cfg);
         if (mgr.save_to_file()) {
             std::cout << "successfully saved global defaults for cpu\n";
+            return 0;
+        }
+    }
+
+    std::cerr << "error: failed to write config file\n";
+    return 1;
+}
+
+static int handle_get_gpu(const ParsedArgs &args) {
+    auto &mgr = ConfigManager::instance();
+    if (!mgr.load_from_file()) {
+        std::cerr << "error: unable to load configuration\n";
+        return 1;
+    }
+
+    auto pkg_opt = resolve_package(args);
+    AppConfig app = pkg_opt.has_value() ? mgr.find_app_config(pkg_opt.value()).value_or(mgr.get_defaults())
+                                        : mgr.get_defaults();
+
+    if (pkg_opt.has_value() && !mgr.find_app_config(pkg_opt.value()).has_value()) {
+        std::cout << "package '" << pkg_opt.value() << "' is not configured (showing defaults)\n";
+    }
+
+    if (args.has("--renderer")) {
+        std::cout << app.gpu_spoof.renderer << "\n";
+        return 0;
+    }
+    if (args.has("--vendor")) {
+        std::cout << app.gpu_spoof.vendor << "\n";
+        return 0;
+    }
+    if (args.has("--version")) {
+        std::cout << app.gpu_spoof.version << "\n";
+        return 0;
+    }
+    if (args.has("--model")) {
+        std::cout << app.gpu_spoof.device_model << "\n";
+        return 0;
+    }
+
+    std::string target = pkg_opt.has_value() ? pkg_opt.value() : "Global Defaults";
+    std::cout << "Target: " << target << "\n"
+              << "GPU Spoofing: " << (app.gpu_spoof.enabled ? "enabled" : "disabled") << "\n"
+              << "  Vendor:       " << app.gpu_spoof.vendor << "\n"
+              << "  Renderer:     " << app.gpu_spoof.renderer << "\n"
+              << "  Version:      " << app.gpu_spoof.version << "\n"
+              << "  Extensions:   " << app.gpu_spoof.extensions << "\n"
+              << "  Model:        " << app.gpu_spoof.device_model << "\n"
+              << "  Manufacturer: " << app.gpu_spoof.device_manufacturer << "\n";
+    return 0;
+}
+
+static int handle_set_gpu(const ParsedArgs &args) {
+    auto &mgr = ConfigManager::instance();
+    mgr.load_from_file();
+
+    auto pkg_opt = resolve_package(args);
+    AppConfig cfg;
+    bool is_app = pkg_opt.has_value();
+
+    if (is_app) {
+        std::string pkg = pkg_opt.value();
+        auto existing = mgr.find_app_config(pkg);
+        if (existing.has_value()) {
+            cfg = existing.value();
+        } else {
+            cfg = mgr.get_defaults();
+            cfg.package_name = pkg;
+        }
+    } else {
+        cfg = mgr.get_defaults();
+    }
+
+    if (args.has("--enable")) {
+        cfg.gpu_spoof.enabled = true;
+    }
+    if (args.has("--disable")) {
+        cfg.gpu_spoof.enabled = false;
+    }
+    if (args.has("--preset")) {
+        std::string preset = args.get_or("--preset", "");
+        if (get_gpu_preset(preset.c_str(), cfg.gpu_spoof)) {
+            cfg.gpu_spoof.enabled = true;
+            std::cout << "applied preset: " << preset << "\n";
+        } else {
+            std::cerr << "error: unknown preset '" << preset << "'. Available: adreno-750, mali-g715, apple-a16, adreno-660\n";
+            return 1;
+        }
+    }
+    if (args.has("--vendor")) {
+        std::string v = args.get_or("--vendor", "");
+        strlcpy(cfg.gpu_spoof.vendor, v.c_str(), sizeof(cfg.gpu_spoof.vendor));
+        cfg.gpu_spoof.enabled = true;
+    }
+    if (args.has("--renderer")) {
+        std::string r = args.get_or("--renderer", "");
+        strlcpy(cfg.gpu_spoof.renderer, r.c_str(), sizeof(cfg.gpu_spoof.renderer));
+        cfg.gpu_spoof.enabled = true;
+    }
+    if (args.has("--version")) {
+        std::string ver = args.get_or("--version", "");
+        strlcpy(cfg.gpu_spoof.version, ver.c_str(), sizeof(cfg.gpu_spoof.version));
+        cfg.gpu_spoof.enabled = true;
+    }
+    if (args.has("--model")) {
+        std::string m = args.get_or("--model", "");
+        strlcpy(cfg.gpu_spoof.device_model, m.c_str(), sizeof(cfg.gpu_spoof.device_model));
+        cfg.gpu_spoof.enabled = true;
+    }
+    if (args.has("--manufacturer")) {
+        std::string mfg = args.get_or("--manufacturer", "");
+        strlcpy(cfg.gpu_spoof.device_manufacturer, mfg.c_str(), sizeof(cfg.gpu_spoof.device_manufacturer));
+        cfg.gpu_spoof.enabled = true;
+    }
+
+    if (is_app) {
+        mgr.set_app_config(cfg);
+        if (mgr.save_to_file()) {
+            std::cout << "successfully saved GPU spoof config for " << cfg.package_name << "\n";
+            return 0;
+        }
+    } else {
+        mgr.set_defaults(cfg);
+        if (mgr.save_to_file()) {
+            std::cout << "successfully saved global defaults for GPU spoof\n";
+            return 0;
+        }
+    }
+
+    std::cerr << "error: failed to write config file\n";
+    return 1;
+}
+
+static int handle_get_resolution(const ParsedArgs &args) {
+    auto &mgr = ConfigManager::instance();
+    if (!mgr.load_from_file()) {
+        std::cerr << "error: unable to load configuration\n";
+        return 1;
+    }
+
+    auto pkg_opt = resolve_package(args);
+    AppConfig app = pkg_opt.has_value() ? mgr.find_app_config(pkg_opt.value()).value_or(mgr.get_defaults())
+                                        : mgr.get_defaults();
+
+    if (pkg_opt.has_value() && !mgr.find_app_config(pkg_opt.value()).has_value()) {
+        std::cout << "package '" << pkg_opt.value() << "' is not configured (showing defaults)\n";
+    }
+
+    if (args.has("--scale")) {
+        std::cout << app.resolution.scale << "\n";
+        return 0;
+    }
+
+    std::string target = pkg_opt.has_value() ? pkg_opt.value() : "Global Defaults";
+    std::cout << "Target: " << target << "\n"
+              << "Resolution Control: " << (app.resolution.enabled ? "enabled" : "disabled") << "\n"
+              << "  Scale:        " << app.resolution.scale << "\n";
+    if (app.resolution.fixed_width > 0 && app.resolution.fixed_height > 0) {
+        std::cout << "  Fixed Size:   " << app.resolution.fixed_width << "x" << app.resolution.fixed_height << "\n";
+    }
+    return 0;
+}
+
+static int handle_set_resolution(const ParsedArgs &args) {
+    auto &mgr = ConfigManager::instance();
+    mgr.load_from_file();
+
+    auto pkg_opt = resolve_package(args);
+    AppConfig cfg;
+    bool is_app = pkg_opt.has_value();
+
+    if (is_app) {
+        std::string pkg = pkg_opt.value();
+        auto existing = mgr.find_app_config(pkg);
+        if (existing.has_value()) {
+            cfg = existing.value();
+        } else {
+            cfg = mgr.get_defaults();
+            cfg.package_name = pkg;
+        }
+    } else {
+        cfg = mgr.get_defaults();
+    }
+
+    if (args.has("--enable")) {
+        cfg.resolution.enabled = true;
+    }
+    if (args.has("--disable")) {
+        cfg.resolution.enabled = false;
+    }
+    if (args.has("--scale")) {
+        cfg.resolution.scale = std::stof(args.get_or("--scale", "1.0"));
+        cfg.resolution.enabled = true;
+    }
+    if (args.has("--width")) {
+        cfg.resolution.fixed_width = std::stoi(args.get_or("--width", "0"));
+        cfg.resolution.enabled = true;
+    }
+    if (args.has("--height")) {
+        cfg.resolution.fixed_height = std::stoi(args.get_or("--height", "0"));
+        cfg.resolution.enabled = true;
+    }
+
+    if (is_app) {
+        mgr.set_app_config(cfg);
+        if (mgr.save_to_file()) {
+            std::cout << "successfully saved resolution config for " << cfg.package_name << "\n";
+            apply_live_updates(cfg.package_name, cfg);
+            return 0;
+        }
+    } else {
+        mgr.set_defaults(cfg);
+        if (mgr.save_to_file()) {
+            std::cout << "successfully saved global defaults for resolution\n";
+            return 0;
+        }
+    }
+
+    std::cerr << "error: failed to write config file\n";
+    return 1;
+}
+
+static int handle_get_texture(const ParsedArgs &args) {
+    auto &mgr = ConfigManager::instance();
+    if (!mgr.load_from_file()) {
+        std::cerr << "error: unable to load configuration\n";
+        return 1;
+    }
+
+    auto pkg_opt = resolve_package(args);
+    AppConfig app = pkg_opt.has_value() ? mgr.find_app_config(pkg_opt.value()).value_or(mgr.get_defaults())
+                                        : mgr.get_defaults();
+
+    if (pkg_opt.has_value() && !mgr.find_app_config(pkg_opt.value()).has_value()) {
+        std::cout << "package '" << pkg_opt.value() << "' is not configured (showing defaults)\n";
+    }
+
+    if (args.has("--downscale")) {
+        std::cout << static_cast<int>(app.texture.downscale_factor) << "\n";
+        return 0;
+    }
+
+    std::string target = pkg_opt.has_value() ? pkg_opt.value() : "Global Defaults";
+    std::cout << "Target: " << target << "\n"
+              << "Texture Control: " << (app.texture.enabled ? "enabled" : "disabled") << "\n"
+              << "  Downscale Factor: " << static_cast<int>(app.texture.downscale_factor) << "x\n"
+              << "  Max Dimension:    " << (app.texture.max_dimension > 0 ? std::to_string(app.texture.max_dimension) + " px" : "unlimited") << "\n"
+              << "  Force 16-bit:     " << (app.texture.force_16bit ? "yes" : "no") << "\n";
+    return 0;
+}
+
+static int handle_set_texture(const ParsedArgs &args) {
+    auto &mgr = ConfigManager::instance();
+    mgr.load_from_file();
+
+    auto pkg_opt = resolve_package(args);
+    AppConfig cfg;
+    bool is_app = pkg_opt.has_value();
+
+    if (is_app) {
+        std::string pkg = pkg_opt.value();
+        auto existing = mgr.find_app_config(pkg);
+        if (existing.has_value()) {
+            cfg = existing.value();
+        } else {
+            cfg = mgr.get_defaults();
+            cfg.package_name = pkg;
+        }
+    } else {
+        cfg = mgr.get_defaults();
+    }
+
+    if (args.has("--enable")) {
+        cfg.texture.enabled = true;
+    }
+    if (args.has("--disable")) {
+        cfg.texture.enabled = false;
+    }
+    if (args.has("--downscale")) {
+        cfg.texture.downscale_factor = static_cast<uint8_t>(std::stoi(args.get_or("--downscale", "1")));
+        cfg.texture.enabled = true;
+    }
+    if (args.has("--max-size")) {
+        cfg.texture.max_dimension = static_cast<uint32_t>(std::stoi(args.get_or("--max-size", "0")));
+        cfg.texture.enabled = true;
+    }
+    if (args.has("--16bit") || args.has("--force-16bit")) {
+        std::string val = args.get_or("--16bit", "true");
+        cfg.texture.force_16bit = (val != "0" && val != "false");
+        cfg.texture.enabled = true;
+    }
+
+    if (is_app) {
+        mgr.set_app_config(cfg);
+        if (mgr.save_to_file()) {
+            std::cout << "successfully saved texture config for " << cfg.package_name << "\n";
+            return 0;
+        }
+    } else {
+        mgr.set_defaults(cfg);
+        if (mgr.save_to_file()) {
+            std::cout << "successfully saved global defaults for texture\n";
             return 0;
         }
     }
@@ -759,6 +1103,32 @@ static Command create_get_cpu_command() {
     cmd.add_option({ "--package", "-p", "Target package (queries global defaults if omitted)", OptionType::REQUIRED, "<pkg>" });
     cmd.add_option({ "--cores", "", "Print CPU cores affinity only", OptionType::NONE });
     cmd.add_option({ "--quota", "", "Print CPU quota utilization only", OptionType::NONE });
+    return cmd;
+}
+
+static Command create_get_gpu_command() {
+    Command cmd("gpu", "Get GPU and device identity spoofing configuration", handle_get_gpu);
+    cmd.add_option({ "--package", "-p", "Target package (queries global defaults if omitted)", OptionType::REQUIRED, "<pkg>" });
+    cmd.add_option({ "--renderer", "", "Print renderer only", OptionType::NONE });
+    cmd.add_option({ "--vendor", "", "Print vendor only", OptionType::NONE });
+    cmd.add_option({ "--version", "", "Print GL version only", OptionType::NONE });
+    cmd.add_option({ "--model", "", "Print device model only", OptionType::NONE });
+    return cmd;
+}
+
+static Command create_get_resolution_command() {
+    Command cmd("resolution", "Get resolution scaling configuration", handle_get_resolution);
+    cmd.add_alias("res");
+    cmd.add_option({ "--package", "-p", "Target package (queries global defaults if omitted)", OptionType::REQUIRED, "<pkg>" });
+    cmd.add_option({ "--scale", "", "Print resolution scale only", OptionType::NONE });
+    return cmd;
+}
+
+static Command create_get_texture_command() {
+    Command cmd("texture", "Get OpenGL ES texture control configuration", handle_get_texture);
+    cmd.add_alias("tex");
+    cmd.add_option({ "--package", "-p", "Target package (queries global defaults if omitted)", OptionType::REQUIRED, "<pkg>" });
+    cmd.add_option({ "--downscale", "", "Print downscale factor only", OptionType::NONE });
     return cmd;
 }
 
@@ -805,6 +1175,44 @@ static Command create_set_cpu_command() {
     return cmd;
 }
 
+static Command create_set_gpu_command() {
+    Command cmd("gpu", "Configure GPU and device identity spoofing", handle_set_gpu);
+    cmd.add_option({ "--package", "-p", "Target package (modifies global defaults if omitted)", OptionType::REQUIRED, "<pkg>" });
+    cmd.add_option({ "--enable", "", "Enable GPU spoofing", OptionType::NONE });
+    cmd.add_option({ "--disable", "", "Disable GPU spoofing", OptionType::NONE });
+    cmd.add_option({ "--preset", "", "Apply GPU preset (adreno-750, mali-g715, apple-a16, adreno-660)", OptionType::REQUIRED, "<preset>" });
+    cmd.add_option({ "--vendor", "", "Set GPU vendor name", OptionType::REQUIRED, "<name>" });
+    cmd.add_option({ "--renderer", "", "Set GPU renderer string", OptionType::REQUIRED, "<name>" });
+    cmd.add_option({ "--version", "", "Set OpenGL ES version string", OptionType::REQUIRED, "<ver>" });
+    cmd.add_option({ "--model", "", "Set device model string", OptionType::REQUIRED, "<model>" });
+    cmd.add_option({ "--manufacturer", "", "Set device manufacturer string", OptionType::REQUIRED, "<mfg>" });
+    return cmd;
+}
+
+static Command create_set_resolution_command() {
+    Command cmd("resolution", "Configure resolution scaling", handle_set_resolution);
+    cmd.add_alias("res");
+    cmd.add_option({ "--package", "-p", "Target package (modifies global defaults if omitted)", OptionType::REQUIRED, "<pkg>" });
+    cmd.add_option({ "--enable", "", "Enable resolution scaling", OptionType::NONE });
+    cmd.add_option({ "--disable", "", "Disable resolution scaling", OptionType::NONE });
+    cmd.add_option({ "--scale", "", "Set resolution scale factor (e.g. 0.5, 0.75)", OptionType::REQUIRED, "<scale>" });
+    cmd.add_option({ "--width", "", "Set fixed width", OptionType::REQUIRED, "<px>" });
+    cmd.add_option({ "--height", "", "Set fixed height", OptionType::REQUIRED, "<px>" });
+    return cmd;
+}
+
+static Command create_set_texture_command() {
+    Command cmd("texture", "Configure OpenGL ES texture control", handle_set_texture);
+    cmd.add_alias("tex");
+    cmd.add_option({ "--package", "-p", "Target package (modifies global defaults if omitted)", OptionType::REQUIRED, "<pkg>" });
+    cmd.add_option({ "--enable", "", "Enable texture control", OptionType::NONE });
+    cmd.add_option({ "--disable", "", "Disable texture control", OptionType::NONE });
+    cmd.add_option({ "--downscale", "", "Set texture downscale factor (e.g. 2, 4)", OptionType::REQUIRED, "<factor>" });
+    cmd.add_option({ "--max-size", "", "Set maximum texture dimension in pixels (e.g. 512, 1024)", OptionType::REQUIRED, "<px>" });
+    cmd.add_option({ "--16bit", "", "Force 16-bit texture format (RGB565 / RGBA4444)", OptionType::OPTIONAL, "[0|1]" });
+    return cmd;
+}
+
 static Command build_cli_tree() {
     Command root("zctl", "Zygisk Throttler command-line control utility");
 
@@ -829,6 +1237,9 @@ static Command build_cli_tree() {
     cmd_get.add_subcommand(create_get_overlay_command());
     cmd_get.add_subcommand(create_get_fps_command());
     cmd_get.add_subcommand(create_get_cpu_command());
+    cmd_get.add_subcommand(create_get_gpu_command());
+    cmd_get.add_subcommand(create_get_resolution_command());
+    cmd_get.add_subcommand(create_get_texture_command());
     root.add_subcommand(std::move(cmd_get));
 
     // set command and subcommands
@@ -836,7 +1247,15 @@ static Command build_cli_tree() {
     cmd_set.add_subcommand(create_set_overlay_command());
     cmd_set.add_subcommand(create_set_fps_command());
     cmd_set.add_subcommand(create_set_cpu_command());
+    cmd_set.add_subcommand(create_set_gpu_command());
+    cmd_set.add_subcommand(create_set_resolution_command());
+    cmd_set.add_subcommand(create_set_texture_command());
     root.add_subcommand(std::move(cmd_set));
+
+    // top-level convenience shortcuts
+    root.add_subcommand(create_set_gpu_command());
+    root.add_subcommand(create_set_resolution_command());
+    root.add_subcommand(create_set_texture_command());
 
     return root;
 }

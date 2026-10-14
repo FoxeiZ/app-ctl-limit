@@ -186,4 +186,135 @@ public class FpsOverlay {
             } catch (Throwable ignored) {}
         });
     }
+
+    private static int sScaleRetryCount = 0;
+
+    public static void applyResolutionScale(final Activity activity, final boolean enabled, final float scale, final int fixedWidth, final int fixedHeight) {
+        if (activity == null) return;
+        sScaleRetryCount = 0;
+        applyResolutionScaleInternal(activity, enabled, scale, fixedWidth, fixedHeight);
+    }
+
+    private static void applyResolutionScaleInternal(final Activity activity, final boolean enabled, final float scale, final int fixedWidth, final int fixedHeight) {
+        if (activity == null) return;
+        sHandler.post(() -> {
+            try {
+                ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
+                int count = applyScaleToSurfaceViews(decor, enabled, scale, fixedWidth, fixedHeight);
+                android.util.Log.i("ZygiskThrottlerOverlay", "applyResolutionScale: found " + count + " target views (enabled=" + enabled + ", scale=" + scale + ", retry=" + sScaleRetryCount + ")");
+                if (count == 0 && enabled && sScaleRetryCount < 10) {
+                    sScaleRetryCount++;
+                    sHandler.postDelayed(() -> applyResolutionScaleInternal(activity, enabled, scale, fixedWidth, fixedHeight), 500);
+                }
+            } catch (Throwable t) {
+                android.util.Log.w("ZygiskThrottlerOverlay", "failed to apply resolution scale", t);
+            }
+        });
+    }
+
+    private static int applyScaleToSurfaceViews(ViewGroup group, boolean enabled, float scale, int fixedWidth, int fixedHeight) {
+        if (group == null) return 0;
+        int count = 0;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof android.view.SurfaceView) {
+                android.view.SurfaceView sv = (android.view.SurfaceView) child;
+                try {
+                    int w = sv.getWidth();
+                    int h = sv.getHeight();
+                    if (w <= 0 || h <= 0) {
+                        android.util.DisplayMetrics dm = sv.getResources().getDisplayMetrics();
+                        w = dm.widthPixels;
+                        h = dm.heightPixels;
+                    }
+
+                    int targetW = (fixedWidth > 0) ? fixedWidth : (Math.max(2, (int)(w * scale)) & ~1);
+                    int targetH = (fixedHeight > 0) ? fixedHeight : (Math.max(2, (int)(h * scale)) & ~1);
+                    if (!enabled || scale >= 0.99f || scale <= 0.05f) {
+                        targetW = w;
+                        targetH = h;
+                    }
+
+                    java.lang.reflect.Field f = null;
+                    try {
+                        f = android.view.SurfaceView.class.getDeclaredField("mBbqSurfaceControl");
+                    } catch (Throwable t1) {
+                        try {
+                            f = android.view.SurfaceView.class.getDeclaredField("mBlastSurfaceControl");
+                        } catch (Throwable ignored) {}
+                    }
+                    if (f != null) {
+                        f.setAccessible(true);
+                        android.view.SurfaceControl sc = (android.view.SurfaceControl) f.get(sv);
+                        if (sc != null) {
+                            android.view.SurfaceControl.Transaction tx = new android.view.SurfaceControl.Transaction();
+                            try {
+                                java.lang.reflect.Method m = tx.getClass().getMethod("setDestinationFrame", android.view.SurfaceControl.class, android.graphics.Rect.class);
+                                m.invoke(tx, sc, new android.graphics.Rect(0, 0, w, h));
+                            } catch (Throwable t2) {
+                                try {
+                                    java.lang.reflect.Method m = tx.getClass().getMethod("setDestinationFrame", android.view.SurfaceControl.class, int.class, int.class);
+                                    m.invoke(tx, sc, w, h);
+                                } catch (Throwable ignored) {}
+                            }
+                            tx.apply();
+                            android.util.Log.i("ZygiskThrottlerOverlay", "applied BBQ setDestinationFrame: " + w + "x" + h);
+                        }
+                    }
+
+                    if (enabled && scale > 0.05f && scale < 0.99f) {
+                        sv.getHolder().setFixedSize(targetW, targetH);
+                    } else {
+                        sv.getHolder().setSizeFromLayout();
+                    }
+
+                    try {
+                        java.lang.reflect.Field cbField = android.view.SurfaceView.class.getDeclaredField("mCallbacks");
+                        cbField.setAccessible(true);
+                        java.util.ArrayList<android.view.SurfaceHolder.Callback> callbacks =
+                            (java.util.ArrayList<android.view.SurfaceHolder.Callback>) cbField.get(sv);
+                        if (callbacks != null) {
+                            synchronized (callbacks) {
+                                for (android.view.SurfaceHolder.Callback cb : callbacks) {
+                                    try {
+                                        cb.surfaceChanged(sv.getHolder(), 0, targetW, targetH);
+                                    } catch (Throwable tcb) {
+                                        android.util.Log.w("ZygiskThrottlerOverlay", "callback surfaceChanged error", tcb);
+                                    }
+                                }
+                            }
+                            android.util.Log.i("ZygiskThrottlerOverlay", "dispatched surfaceChanged to " + callbacks.size() + " callbacks (" + targetW + "x" + targetH + ")");
+                        }
+                    } catch (Throwable tcb) {
+                        android.util.Log.w("ZygiskThrottlerOverlay", "failed to dispatch surfaceChanged callbacks", tcb);
+                    }
+                } catch (Throwable t) {
+                    android.util.Log.w("ZygiskThrottlerOverlay", "failed to update BBQ destination frame", t);
+                }
+                count++;
+            } else if (child instanceof android.view.TextureView) {
+                android.view.TextureView tv = (android.view.TextureView) child;
+                if (enabled && scale > 0.05f && scale <= 1.0f) {
+                    int w = tv.getWidth();
+                    int h = tv.getHeight();
+                    if (w <= 0 || h <= 0) {
+                        android.util.DisplayMetrics dm = tv.getResources().getDisplayMetrics();
+                        w = dm.widthPixels;
+                        h = dm.heightPixels;
+                    }
+                    int targetW = (fixedWidth > 0) ? fixedWidth : (Math.max(2, (int)(w * scale)) & ~1);
+                    int targetH = (fixedHeight > 0) ? fixedHeight : (Math.max(2, (int)(h * scale)) & ~1);
+                    android.graphics.SurfaceTexture st = tv.getSurfaceTexture();
+                    if (st != null) {
+                        st.setDefaultBufferSize(targetW, targetH);
+                        android.util.Log.i("ZygiskThrottlerOverlay", "TextureView setDefaultBufferSize(" + targetW + ", " + targetH + ")");
+                    }
+                }
+                count++;
+            } else if (child instanceof ViewGroup) {
+                count += applyScaleToSurfaceViews((ViewGroup) child, enabled, scale, fixedWidth, fixedHeight);
+            }
+        }
+        return count;
+    }
 }
