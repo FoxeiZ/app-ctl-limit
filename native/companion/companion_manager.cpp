@@ -126,6 +126,7 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
         resp.resolution_scale = cfg.resolution.scale;
         resp.resolution_fixed_width = cfg.resolution.fixed_width;
         resp.resolution_fixed_height = cfg.resolution.fixed_height;
+        resp.resolution_mode = static_cast<uint8_t>(cfg.resolution.mode);
 
         resp.texture_enabled = cfg.texture.enabled ? 1 : 0;
         resp.texture_downscale_factor = cfg.texture.downscale_factor;

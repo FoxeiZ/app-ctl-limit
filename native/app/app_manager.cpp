@@ -37,6 +37,7 @@ void AppManager::set_context(zygisk::Api *api, JNIEnv *env) {
         JavaVM *jvm = nullptr;
         if (env->GetJavaVM(&jvm) == JNI_OK && jvm) {
             FpsOverlayController::instance().set_jvm(jvm);
+            ResolutionController::instance().set_jvm(jvm);
         }
     }
 }
@@ -132,6 +133,7 @@ bool AppManager::query_companion_config(const char *process_name) {
     active_config_.resolution.scale = resp.resolution_scale;
     active_config_.resolution.fixed_width = resp.resolution_fixed_width;
     active_config_.resolution.fixed_height = resp.resolution_fixed_height;
+    active_config_.resolution.mode = static_cast<ResolutionMode>(resp.resolution_mode);
 
     active_config_.texture.enabled = (resp.texture_enabled != 0);
     active_config_.texture.downscale_factor = resp.texture_downscale_factor;
@@ -222,7 +224,7 @@ void AppManager::on_post_specialize() {
     ResolutionController::instance().post_specialize();
     TextureController::instance().post_specialize();
 
-    if (active_config_.fps_limit.enabled || active_config_.overlay.enabled) {
+    if (active_config_.fps_limit.enabled || active_config_.overlay.enabled || active_config_.resolution.enabled) {
         install_graphics_hooks();
     }
 }

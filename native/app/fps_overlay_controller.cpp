@@ -27,8 +27,6 @@ bool FpsOverlayController::init(const AppConfig &config) {
     std::lock_guard<std::mutex> lock(mutex_);
     package_name_ = config.package_name;
     config_ = config.overlay;
-    res_config_ = config.resolution;
-    res_dirty_.store(res_config_.enabled, std::memory_order_release);
     enabled_ = config_.enabled;
     last_update_ns_ = 0;
     LOGI("fps overlay controller initialized: enabled=%d, interval=%u ms, template=%s",
@@ -178,13 +176,6 @@ bool FpsOverlayController::load_dex_class(JNIEnv *env) {
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         LOGE("failed to get hide method ID in throttler.FpsOverlay");
-    }
-
-    apply_resolution_mid_ = env->GetStaticMethodID(overlay_class_, "applyResolutionScale",
-                                                   "(Landroid/app/Activity;ZFII)V");
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        LOGW("failed to get applyResolutionScale method ID in throttler.FpsOverlay");
     }
 
     dex_loaded_ = (configure_mid_ && update_text_mid_ && hide_mid_);
@@ -368,23 +359,6 @@ void FpsOverlayController::reload_config_if_needed(JNIEnv *env) {
     if (offset_y)
         config_.offset_y = offset_y->valueint;
 
-    cJSON *res_obj = cJSON_GetObjectItem(root, "resolution");
-    if (res_obj) {
-        cJSON *en = cJSON_GetObjectItem(res_obj, "enabled");
-        if (en)
-            res_config_.enabled = cJSON_IsTrue(en);
-        cJSON *sc = cJSON_GetObjectItem(res_obj, "scale");
-        if (sc && cJSON_IsNumber(sc))
-            res_config_.scale = static_cast<float>(sc->valuedouble);
-        cJSON *fw = cJSON_GetObjectItem(res_obj, "fixed_width");
-        if (fw && cJSON_IsNumber(fw))
-            res_config_.fixed_width = fw->valueint;
-        cJSON *fh = cJSON_GetObjectItem(res_obj, "fixed_height");
-        if (fh && cJSON_IsNumber(fh))
-            res_config_.fixed_height = fh->valueint;
-        res_dirty_.store(true, std::memory_order_release);
-    }
-
     cJSON_Delete(root);
 
     jobject act = get_foreground_activity(env);
@@ -394,37 +368,10 @@ void FpsOverlayController::reload_config_if_needed(JNIEnv *env) {
         } else if (enabled_) {
             apply_configuration(env, act);
         }
-        if (res_dirty_.exchange(false, std::memory_order_acq_rel)) {
-            apply_resolution(env, act);
-        }
         env->DeleteLocalRef(act);
     }
     LOGI("fps overlay config reloaded on the fly: enabled=%d, template=%s",
          enabled_ ? 1 : 0, config_.custom_template);
-}
-
-void FpsOverlayController::apply_resolution(JNIEnv *env, jobject activity) {
-    if (!env || !activity || !overlay_class_ || !apply_resolution_mid_)
-        return;
-    env->CallStaticVoidMethod(overlay_class_, apply_resolution_mid_, activity,
-                              static_cast<jboolean>(res_config_.enabled),
-                              static_cast<jfloat>(res_config_.scale),
-                              static_cast<jint>(res_config_.fixed_width),
-                              static_cast<jint>(res_config_.fixed_height));
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-    }
-    LOGI("applied Java SurfaceHolder resolution scale: enabled=%d, scale=%.2f, fixed=%dx%d",
-         res_config_.enabled ? 1 : 0, res_config_.scale, res_config_.fixed_width, res_config_.fixed_height);
-}
-
-void FpsOverlayController::sync_resolution(bool enabled, float scale, int32_t fixed_w, int32_t fixed_h) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    res_config_.enabled = enabled;
-    res_config_.scale = scale;
-    res_config_.fixed_width = fixed_w;
-    res_config_.fixed_height = fixed_h;
-    res_dirty_.store(true, std::memory_order_release);
 }
 
 static inline uint64_t get_time_ns() {
@@ -439,18 +386,6 @@ void FpsOverlayController::on_frame(double actual_fps, double frame_time_ms, uin
         return;
 
     reload_config_if_needed(env);
-
-    if (res_dirty_.load(std::memory_order_acquire)) {
-        if (load_dex_class(env)) {
-            jobject act = get_foreground_activity(env);
-            if (act) {
-                if (res_dirty_.exchange(false, std::memory_order_acq_rel)) {
-                    apply_resolution(env, act);
-                }
-                env->DeleteLocalRef(act);
-            }
-        }
-    }
 
     if (!enabled_)
         return;

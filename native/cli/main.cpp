@@ -109,6 +109,7 @@ static void sync_overlay_cache_file(const std::string &pkg, const OverlayConfig 
         cJSON_AddNumberToObject(res_obj, "scale", resolution->scale);
         cJSON_AddNumberToObject(res_obj, "fixed_width", resolution->fixed_width);
         cJSON_AddNumberToObject(res_obj, "fixed_height", resolution->fixed_height);
+        cJSON_AddStringToObject(res_obj, "mode", resolution_mode_to_str(resolution->mode));
         cJSON_AddItemToObject(root, "resolution", res_obj);
     }
 
@@ -920,6 +921,7 @@ static int handle_get_resolution(const ParsedArgs &args) {
     std::string target = pkg_opt.has_value() ? pkg_opt.value() : "Global Defaults";
     std::cout << "Target: " << target << "\n"
               << "Resolution Control: " << (app.resolution.enabled ? "enabled" : "disabled") << "\n"
+              << "  Mode:         " << resolution_mode_to_str(app.resolution.mode) << "\n"
               << "  Scale:        " << app.resolution.scale << "\n";
     if (app.resolution.fixed_width > 0 && app.resolution.fixed_height > 0) {
         std::cout << "  Fixed Size:   " << app.resolution.fixed_width << "x" << app.resolution.fixed_height << "\n";
@@ -953,6 +955,9 @@ static int handle_set_resolution(const ParsedArgs &args) {
     }
     if (args.has("--disable")) {
         cfg.resolution.enabled = false;
+    }
+    if (args.has("--mode")) {
+        cfg.resolution.mode = str_to_resolution_mode(args.get_or("--mode", "auto").c_str());
     }
     if (args.has("--scale")) {
         cfg.resolution.scale = std::stof(args.get_or("--scale", "1.0"));

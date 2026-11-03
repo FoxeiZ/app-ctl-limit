@@ -89,11 +89,18 @@ struct GpuSpoofConfig {
     char device_manufacturer[64] = { 0 };
 };
 
+enum class ResolutionMode : uint8_t {
+    AUTO = 0,
+    BUFFER = 1,
+    VIEWPORT = 2
+};
+
 struct ResolutionConfig {
     bool enabled = false;
     float scale = 1.0f;
     int32_t fixed_width = 0;
     int32_t fixed_height = 0;
+    ResolutionMode mode = ResolutionMode::AUTO;
 };
 
 struct TextureConfig {
@@ -168,6 +175,7 @@ struct IpcCheckAppResp {
     float resolution_scale;
     int32_t resolution_fixed_width;
     int32_t resolution_fixed_height;
+    uint8_t resolution_mode;
     uint8_t texture_enabled;
     uint8_t texture_downscale_factor;
     uint32_t texture_max_dimension;

@@ -48,7 +48,8 @@
       "enabled": false,
       "scale": 1.0,
       "fixed_width": 0,
-      "fixed_height": 0
+      "fixed_height": 0,
+      "mode": "auto"
     },
     "texture": {
       "enabled": false,

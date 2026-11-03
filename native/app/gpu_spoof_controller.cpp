@@ -87,8 +87,7 @@ static void apply_spoof_to_vk_properties(VkPhysicalDeviceProperties *pProperties
         return;
 
     if (cfg.renderer[0] != '\0') {
-        strncpy(pProperties->deviceName, cfg.renderer, sizeof(pProperties->deviceName) - 1);
-        pProperties->deviceName[sizeof(pProperties->deviceName) - 1] = '\0';
+        strlcpy(pProperties->deviceName, cfg.renderer, sizeof(pProperties->deviceName));
     }
     uint32_t vid = resolve_vendor_id(cfg.vendor);
     if (vid != 0) {
@@ -143,13 +142,11 @@ static int hooked___system_property_get(const char *name, char *value) {
     const auto &cfg = GpuSpoofController::instance().get_config();
     if (cfg.enabled && name && value) {
         if (strcmp(name, "ro.product.model") == 0 && cfg.device_model[0] != '\0') {
-            strncpy(value, cfg.device_model, PROP_VALUE_MAX - 1);
-            value[PROP_VALUE_MAX - 1] = '\0';
+            strlcpy(value, cfg.device_model, PROP_VALUE_MAX);
             return static_cast<int>(strlen(value));
         }
         if (strcmp(name, "ro.product.manufacturer") == 0 && cfg.device_manufacturer[0] != '\0') {
-            strncpy(value, cfg.device_manufacturer, PROP_VALUE_MAX - 1);
-            value[PROP_VALUE_MAX - 1] = '\0';
+            strlcpy(value, cfg.device_manufacturer, PROP_VALUE_MAX);
             return static_cast<int>(strlen(value));
         }
     }

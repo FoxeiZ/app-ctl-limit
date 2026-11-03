@@ -121,6 +121,22 @@ OverlayColor str_to_overlay_color(const char *str) {
     return OverlayColor::GREEN;
 }
 
+const char *resolution_mode_to_str(ResolutionMode mode) {
+    switch (mode) {
+        case ResolutionMode::BUFFER: return "buffer";
+        case ResolutionMode::VIEWPORT: return "viewport";
+        case ResolutionMode::AUTO:
+        default: return "auto";
+    }
+}
+
+ResolutionMode str_to_resolution_mode(const char *str) {
+    if (!str) return ResolutionMode::AUTO;
+    if (strcmp(str, "buffer") == 0) return ResolutionMode::BUFFER;
+    if (strcmp(str, "viewport") == 0) return ResolutionMode::VIEWPORT;
+    return ResolutionMode::AUTO;
+}
+
 static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defaults) {
     // fps limit
     cJSON *fps = cJSON_GetObjectItem(item, "fps_limit");
@@ -295,6 +311,8 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
         cfg.resolution.fixed_width = fw ? fw->valueint : defaults.resolution.fixed_width;
         cJSON *fh = cJSON_GetObjectItem(res, "fixed_height");
         cfg.resolution.fixed_height = fh ? fh->valueint : defaults.resolution.fixed_height;
+        cJSON *mode = cJSON_GetObjectItem(res, "mode");
+        cfg.resolution.mode = (mode && mode->valuestring) ? str_to_resolution_mode(mode->valuestring) : defaults.resolution.mode;
     } else {
         cfg.resolution = defaults.resolution;
     }
@@ -480,6 +498,7 @@ static cJSON *serialize_subsystems(const AppConfig &cfg) {
     cJSON_AddNumberToObject(res, "scale", cfg.resolution.scale);
     cJSON_AddNumberToObject(res, "fixed_width", cfg.resolution.fixed_width);
     cJSON_AddNumberToObject(res, "fixed_height", cfg.resolution.fixed_height);
+    cJSON_AddStringToObject(res, "mode", resolution_mode_to_str(cfg.resolution.mode));
     cJSON_AddItemToObject(item, "resolution", res);
 
     cJSON *tex = cJSON_CreateObject();
