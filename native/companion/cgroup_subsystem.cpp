@@ -1,8 +1,11 @@
 #include "cgroup_subsystem.hpp"
 
+#include <algorithm>
 #include <android/log.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <fstream>
+#include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -26,23 +29,37 @@ bool CgroupSubsystem::write_file(const std::string &path, const std::string &con
 }
 
 static bool create_dir_if_missing(const std::string &dir_path) {
-    struct stat st;
-    if (stat(dir_path.c_str(), &st) == 0) {
-        return S_ISDIR(st.st_mode);
+    if (mkdir(dir_path.c_str(), 0755) == 0) {
+        return true;
     }
-    return mkdir(dir_path.c_str(), 0755) == 0;
+    if (errno == EEXIST) {
+        struct stat st;
+        return stat(dir_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    }
+    return false;
+}
+
+static bool has_exact_controller_token(const std::string &controllers, const char *target) {
+    std::istringstream iss(controllers);
+    std::string tok;
+    while (iss >> tok) {
+        if (tok == target) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool CgroupSubsystem::detect_cgroup_version() {
     struct stat st;
-    // check cgroup v2 root and verify cpu controller is available
+    // check cgroup v2 root and verify exact "cpu" controller token (avoid matching "cpuset"/"cpuacct")
     if (stat("/sys/fs/cgroup/cgroup.controllers", &st) == 0) {
         std::ifstream f("/sys/fs/cgroup/cgroup.controllers");
         std::string controllers;
         if (f.is_open()) {
             std::getline(f, controllers);
         }
-        if (controllers.find("cpu") != std::string::npos) {
+        if (has_exact_controller_token(controllers, "cpu")) {
             is_v2_ = true;
             base_path_ = "/sys/fs/cgroup/zygisk_throttler";
             LOGI("cgroup v2 detected at /sys/fs/cgroup");
@@ -67,12 +84,26 @@ bool CgroupSubsystem::init() {
         return false;
     }
 
-    create_dir_if_missing(base_path_);
-
     if (is_v2_) {
-        // enable cpu controller in parent subtree control
-        write_file("/sys/fs/cgroup/cgroup.subtree_control", "+cpu");
-        write_file(base_path_ + "/cgroup.subtree_control", "+cpu");
+        bool v2_ok = write_file("/sys/fs/cgroup/cgroup.subtree_control", "+cpu") &&
+                     create_dir_if_missing(base_path_) &&
+                     write_file(base_path_ + "/cgroup.subtree_control", "+cpu");
+        if (!v2_ok) {
+            struct stat st;
+            if (stat("/dev/cpuctl", &st) == 0) {
+                LOGW("cgroup v2 cpu subtree setup failed; falling back to cgroup v1 /dev/cpuctl");
+                is_v2_ = false;
+                base_path_ = "/dev/cpuctl/zygisk_throttler";
+            } else {
+                LOGE("cgroup v2 initialization failed and /dev/cpuctl unavailable");
+                return false;
+            }
+        }
+    }
+
+    if (!is_v2_ && !create_dir_if_missing(base_path_)) {
+        LOGE("failed to create cgroup v1 base directory: %s", base_path_.c_str());
+        return false;
     }
 
     return true;
@@ -105,12 +136,16 @@ bool CgroupSubsystem::setup_v1_hierarchy(const std::string &pkg, uint32_t quota_
     }
 
     if (period_us > 0) {
-        uint32_t shares = std::max(2U, (1024U * quota_us) / period_us);
+        uint64_t shares = std::max<uint64_t>(2ULL, (1024ULL * static_cast<uint64_t>(quota_us)) / period_us);
         write_file(app_dir + "/cpu.shares", std::to_string(shares));
     }
 
-    write_file(app_dir + "/cpu.cfs_period_us", std::to_string(period_us));
-    write_file(app_dir + "/cpu.cfs_quota_us", std::to_string(quota_us));
+    bool period_ok = write_file(app_dir + "/cpu.cfs_period_us", std::to_string(period_us));
+    bool quota_ok = write_file(app_dir + "/cpu.cfs_quota_us", std::to_string(quota_us));
+    if (!period_ok || !quota_ok) {
+        LOGE("failed to write cgroup v1 cfs quota/period for %s", pkg.c_str());
+        return false;
+    }
 
     LOGI("cgroup v1 configured for %s: quota=%u period=%u", pkg.c_str(), quota_us, period_us);
     return true;

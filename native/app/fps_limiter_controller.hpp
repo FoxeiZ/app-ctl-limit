@@ -24,7 +24,7 @@ public:
     void post_specialize() override;
     void shutdown() override;
 
-    void pace_frame();
+    void pace_frame(bool is_fallback_surface = false);
     bool is_enabled() const { return enabled_.load(std::memory_order_acquire); }
     uint32_t get_target_fps() const { return target_fps_.load(std::memory_order_acquire); }
 

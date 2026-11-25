@@ -6,6 +6,7 @@
 #include <GLES3/gl3.h>
 #include <algorithm>
 #include <android/log.h>
+#include <atomic>
 #include <cstring>
 #include <dlfcn.h>
 #include <vector>
@@ -22,11 +23,13 @@ namespace {
 
 using TexImage2DFn = void (*)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
 using GlGetIntegervFn = void (*)(GLenum, GLint *);
+using GlGetStringFn = const GLubyte *(*)(GLenum);
 
 TexImage2DFn orig_gles2_glTexImage2D = nullptr;
 TexImage2DFn orig_gles3_glTexImage2D = nullptr;
 TexImage2DFn orig_gles1_glTexImage2D = nullptr;
-GlGetIntegervFn s_glGetIntegerv = nullptr;
+std::atomic<GlGetIntegervFn> s_glGetIntegerv { nullptr };
+std::atomic<GlGetStringFn> s_glGetString { nullptr };
 
 size_t aligned_row_bytes(int width, int bytes_per_pixel, int alignment) {
     size_t raw = static_cast<size_t>(width) * static_cast<size_t>(bytes_per_pixel);
@@ -123,32 +126,66 @@ void downsample_and_convert_rgb565(const uint8_t *src, int src_w, int src_h,
     }
 }
 
+bool is_gles3_context(GlGetStringFn get_string_fn) {
+    if (!get_string_fn)
+        return false;
+    const char *ver = reinterpret_cast<const char *>(get_string_fn(GL_VERSION));
+    return ver && strstr(ver, "OpenGL ES 3.") != nullptr;
+}
+
 bool has_non_standard_unpack_state(int &out_align) {
     out_align = 4;
-    if (!s_glGetIntegerv) {
+    GlGetIntegervFn get_int = s_glGetIntegerv.load(std::memory_order_acquire);
+    GlGetStringFn get_str = s_glGetString.load(std::memory_order_acquire);
+    if (!get_int || !get_str) {
         void *gles = dlopen("libGLESv2.so", RTLD_NOW | RTLD_NOLOAD);
         if (gles) {
-            s_glGetIntegerv = reinterpret_cast<GlGetIntegervFn>(dlsym(gles, "glGetIntegerv"));
+            if (!get_int) {
+                get_int = reinterpret_cast<GlGetIntegervFn>(dlsym(gles, "glGetIntegerv"));
+                if (get_int)
+                    s_glGetIntegerv.store(get_int, std::memory_order_release);
+            }
+            if (!get_str) {
+                get_str = reinterpret_cast<GlGetStringFn>(dlsym(gles, "glGetString"));
+                if (get_str)
+                    s_glGetString.store(get_str, std::memory_order_release);
+            }
+            dlclose(gles);
         }
     }
-    if (!s_glGetIntegerv)
+    if (!get_int)
         return false;
 
-    GLint pbo = 0;
-    s_glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
-    if (pbo != 0) {
-        // pixels is a GPU buffer offset, not a CPU pointer; never dereference
-        return true;
-    }
+    // only query ES 3.0 unpack state on ES 3.0+ contexts so ES 2.0 does not get GL_INVALID_ENUM
+    if (is_gles3_context(get_str)) {
+        GLint pbo = 0;
+        get_int(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+        if (pbo != 0) {
+            // pixels is a GPU buffer offset, not a CPU pointer; never dereference
+            return true;
+        }
 
-    GLint row_len = 0;
-    s_glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_len);
-    if (row_len != 0) {
-        return true;
+        GLint row_len = 0;
+        get_int(GL_UNPACK_ROW_LENGTH, &row_len);
+        if (row_len != 0) {
+            return true;
+        }
+
+        GLint skip_pixels = 0;
+        get_int(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
+        if (skip_pixels != 0) {
+            return true;
+        }
+
+        GLint skip_rows = 0;
+        get_int(GL_UNPACK_SKIP_ROWS, &skip_rows);
+        if (skip_rows != 0) {
+            return true;
+        }
     }
 
     GLint align = 4;
-    s_glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+    get_int(GL_UNPACK_ALIGNMENT, &align);
     if (align == 1 || align == 2 || align == 4 || align == 8) {
         out_align = align;
     }
@@ -171,8 +208,14 @@ void handle_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         return;
 
     const auto &cfg = TextureController::instance().get_config();
-    if (!cfg.enabled || width <= 0 || height <= 0) {
+    if (!cfg.enabled || width <= 0 || height <= 0 || level < 0) {
         orig_fn(target, level, internalformat, width, height, border, format, type, pixels);
+        return;
+    }
+
+    // never resize null-pixel allocations (covers PBO offset 0, FBO attachments, and glTexSubImage2D atlases)
+    if (!pixels) {
+        orig_fn(target, level, internalformat, width, height, border, format, type, nullptr);
         return;
     }
 
@@ -195,12 +238,6 @@ void handle_glTexImage2D(GLenum target, GLint level, GLint internalformat,
     // if no dimensions changed and 16-bit forcing is not active, forward directly
     if (target_w == width && target_h == height && !cfg.force_16bit) {
         orig_fn(target, level, internalformat, width, height, border, format, type, pixels);
-        return;
-    }
-
-    // handle buffer allocation with no initial pixel data
-    if (!pixels) {
-        orig_fn(target, level, internalformat, target_w, target_h, border, format, type, nullptr);
         return;
     }
 

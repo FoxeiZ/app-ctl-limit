@@ -16,6 +16,9 @@ public:
     // hooks a symbol using RTLD_NOLOAD first (avoiding eager dlopen) and falls back to deferred sym_name hook
     bool hook_symbol(const char *lib_name, const char *sym_name, void *proxy, void **orig_out);
 
+    // returns true if addr matches a hooked symbol target (immediate or deferred) to prevent recursive calls
+    bool is_hooked_symbol_address(const char *lib_name, const char *sym_name, void *addr);
+
     // registers an interceptor on the shared vkGetInstanceProcAddr hook
     void register_vk_instance_proc_interceptor(const char *proc_name, VkProcInterceptor interceptor);
 

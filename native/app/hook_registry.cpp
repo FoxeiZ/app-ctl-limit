@@ -59,7 +59,9 @@ HookRegistry &HookRegistry::instance() {
 
 void HookRegistry::init_shadowhook() {
     std::call_once(s_shadowhook_once, []() {
-#ifdef NDEBUG
+#if defined(ZYGISK_THROTTLER_DEBUG)
+        constexpr bool debuggable = (ZYGISK_THROTTLER_DEBUG != 0);
+#elif defined(NDEBUG)
         constexpr bool debuggable = false;
 #else
         constexpr bool debuggable = true;
@@ -82,6 +84,7 @@ bool HookRegistry::hook_symbol(const char *lib_name, const char *sym_name, void 
     void *handle = dlopen(lib_name, RTLD_NOW | RTLD_NOLOAD);
     if (handle) {
         void *sym_addr = dlsym(handle, sym_name);
+        dlclose(handle);
         if (sym_addr) {
             if (s_hooked_addrs.count(sym_addr) > 0) {
                 LOGD("skipping duplicate hook for %s:%s at %p", lib_name, sym_name, sym_addr);
@@ -114,6 +117,32 @@ bool HookRegistry::hook_symbol(const char *lib_name, const char *sym_name, void 
     }
     LOGW("hook_sym_name %s failed: err %d (%s)", key.c_str(), err, shadowhook_to_errmsg(err));
     return false;
+}
+
+bool HookRegistry::is_hooked_symbol_address(const char *lib_name, const char *sym_name, void *addr) {
+    if (!addr)
+        return false;
+
+    std::lock_guard<std::mutex> lock(s_hook_mutex);
+    if (s_hooked_addrs.count(addr) > 0)
+        return true;
+
+    if (!lib_name || !sym_name)
+        return false;
+
+    std::string key = std::string(lib_name) + ":" + sym_name;
+    if (s_hooked_names.count(key) == 0)
+        return false;
+
+    void *handle = dlopen(lib_name, RTLD_NOW | RTLD_NOLOAD);
+    if (!handle)
+        return false;
+    void *sym_addr = dlsym(handle, sym_name);
+    dlclose(handle);
+    if (sym_addr) {
+        s_hooked_addrs.insert(sym_addr);
+    }
+    return sym_addr == addr;
 }
 
 void HookRegistry::ensure_vk_instance_proc_hooked() {

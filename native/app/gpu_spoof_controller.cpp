@@ -111,7 +111,7 @@ void apply_spoof_to_vk_properties(VkPhysicalDeviceProperties *pProperties) {
 void hooked_vkGetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties *pProperties) {
     auto fn = s_orig_vkGetPhysicalDeviceProperties.load(std::memory_order_acquire);
     if (!fn)
-        fn = orig_vkGetPhysicalDeviceProperties_sym;
+        fn = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties_sym, __ATOMIC_ACQUIRE);
     if (fn) {
         fn(physicalDevice, pProperties);
     }
@@ -121,7 +121,7 @@ void hooked_vkGetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhy
 void hooked_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *pProperties) {
     auto fn = s_orig_vkGetPhysicalDeviceProperties2.load(std::memory_order_acquire);
     if (!fn)
-        fn = orig_vkGetPhysicalDeviceProperties2_sym;
+        fn = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties2_sym, __ATOMIC_ACQUIRE);
     if (fn) {
         fn(physicalDevice, pProperties);
     }
@@ -133,7 +133,7 @@ void hooked_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPh
 void hooked_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2KHR *pProperties) {
     auto fn = s_orig_vkGetPhysicalDeviceProperties2KHR.load(std::memory_order_acquire);
     if (!fn)
-        fn = orig_vkGetPhysicalDeviceProperties2KHR_sym;
+        fn = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties2KHR_sym, __ATOMIC_ACQUIRE);
     if (fn) {
         fn(physicalDevice, pProperties);
     }
@@ -145,27 +145,39 @@ void hooked_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, V
 PFN_vkVoidFunction intercept_vkGetPhysicalDeviceProperties(PFN_vkVoidFunction real_fn) {
     if (!real_fn)
         return nullptr;
-    VkGetPhysDevPropsFn expected = nullptr;
-    s_orig_vkGetPhysicalDeviceProperties.compare_exchange_strong(
-        expected, reinterpret_cast<VkGetPhysDevPropsFn>(real_fn), std::memory_order_acq_rel);
+    auto real_addr = reinterpret_cast<void *>(real_fn);
+    if (real_addr != reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties) &&
+        !HookRegistry::instance().is_hooked_symbol_address("libvulkan.so", "vkGetPhysicalDeviceProperties", real_addr)) {
+        VkGetPhysDevPropsFn expected = nullptr;
+        s_orig_vkGetPhysicalDeviceProperties.compare_exchange_strong(
+            expected, reinterpret_cast<VkGetPhysDevPropsFn>(real_fn), std::memory_order_acq_rel);
+    }
     return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties);
 }
 
 PFN_vkVoidFunction intercept_vkGetPhysicalDeviceProperties2(PFN_vkVoidFunction real_fn) {
     if (!real_fn)
         return nullptr;
-    VkGetPhysDevProps2Fn expected = nullptr;
-    s_orig_vkGetPhysicalDeviceProperties2.compare_exchange_strong(
-        expected, reinterpret_cast<VkGetPhysDevProps2Fn>(real_fn), std::memory_order_acq_rel);
+    auto real_addr = reinterpret_cast<void *>(real_fn);
+    if (real_addr != reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties2) &&
+        !HookRegistry::instance().is_hooked_symbol_address("libvulkan.so", "vkGetPhysicalDeviceProperties2", real_addr)) {
+        VkGetPhysDevProps2Fn expected = nullptr;
+        s_orig_vkGetPhysicalDeviceProperties2.compare_exchange_strong(
+            expected, reinterpret_cast<VkGetPhysDevProps2Fn>(real_fn), std::memory_order_acq_rel);
+    }
     return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties2);
 }
 
 PFN_vkVoidFunction intercept_vkGetPhysicalDeviceProperties2KHR(PFN_vkVoidFunction real_fn) {
     if (!real_fn)
         return nullptr;
-    VkGetPhysDevProps2KhrFn expected = nullptr;
-    s_orig_vkGetPhysicalDeviceProperties2KHR.compare_exchange_strong(
-        expected, reinterpret_cast<VkGetPhysDevProps2KhrFn>(real_fn), std::memory_order_acq_rel);
+    auto real_addr = reinterpret_cast<void *>(real_fn);
+    if (real_addr != reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties2KHR) &&
+        !HookRegistry::instance().is_hooked_symbol_address("libvulkan.so", "vkGetPhysicalDeviceProperties2KHR", real_addr)) {
+        VkGetPhysDevProps2KhrFn expected = nullptr;
+        s_orig_vkGetPhysicalDeviceProperties2KHR.compare_exchange_strong(
+            expected, reinterpret_cast<VkGetPhysDevProps2KhrFn>(real_fn), std::memory_order_acq_rel);
+    }
     return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties2KHR);
 }
 

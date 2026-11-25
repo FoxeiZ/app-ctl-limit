@@ -132,7 +132,14 @@ void FpsLimiterController::shutdown() {
     enabled_.store(false, std::memory_order_release);
 }
 
-void FpsLimiterController::pace_frame() {
+void FpsLimiterController::pace_frame(bool is_fallback_surface) {
+    // set minimum timer slack on each render thread (timer slack is per-thread on Linux)
+    thread_local bool t_timer_slack_set = false;
+    if (!t_timer_slack_set) {
+        prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
+        t_timer_slack_set = true;
+    }
+
     int32_t pending = s_pending_fps.exchange(-1, std::memory_order_acq_rel);
     bool overlay_active = FpsOverlayController::instance().is_enabled();
     bool res_active = ResolutionController::instance().is_enabled();
@@ -147,6 +154,12 @@ void FpsLimiterController::pace_frame() {
     double report_ft_ms = 0.0;
     uint32_t effective_target = 0;
     bool run_callbacks = true;
+    uint64_t sleep_target_ns = 0;
+    uint64_t frame_delta_ns = 0;
+    bool account_frame = false;
+    bool is_enabled = false;
+    uint32_t cur_target = 0;
+    uint64_t now_ns = 0;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -168,11 +181,11 @@ void FpsLimiterController::pace_frame() {
             }
         }
 
-        bool is_enabled = enabled_.load(std::memory_order_acquire);
-        uint32_t cur_target = target_fps_.load(std::memory_order_acquire);
+        is_enabled = enabled_.load(std::memory_order_acquire);
+        cur_target = target_fps_.load(std::memory_order_acquire);
         effective_target = is_enabled ? cur_target : 0;
 
-        uint64_t now_ns = get_monotonic_ns();
+        now_ns = get_monotonic_ns();
         if (last_presentation_ns_ == 0) {
             last_presentation_ns_ = now_ns;
             last_log_ns_ = now_ns;
@@ -181,60 +194,67 @@ void FpsLimiterController::pace_frame() {
             // still dispatch pending reload callbacks on the first frame
             run_callbacks = has_pending;
         } else {
-            uint64_t frame_delta_ns = (now_ns > last_presentation_ns_) ? (now_ns - last_presentation_ns_) : 0;
-            // drop duplicate or nested presentation calls within the same frame window
-            if (frame_delta_ns < 1000000ULL) {
+            frame_delta_ns = (now_ns > last_presentation_ns_) ? (now_ns - last_presentation_ns_) : 0;
+            // only apply sub-1ms duplicate drop on fallback Surface hooks, never on EGL/Vulkan presentations
+            if (is_fallback_surface && frame_delta_ns < 1000000ULL) {
                 run_callbacks = has_pending;
             } else {
-                bool did_sleep = false;
+                account_frame = true;
                 if (is_enabled && frame_interval_ns_ > 0) {
                     uint64_t target_ns = last_presentation_ns_ + frame_interval_ns_;
                     if (now_ns > target_ns + frame_interval_ns_) {
                         last_presentation_ns_ = now_ns;
                     } else if (now_ns < target_ns) {
-                        sleep_until_ns(target_ns);
+                        sleep_target_ns = target_ns;
                         last_presentation_ns_ = target_ns;
-                        did_sleep = true;
                     } else {
                         last_presentation_ns_ = target_ns;
                     }
                 } else {
                     last_presentation_ns_ = now_ns;
                 }
-
-                frame_count_++;
-                fps_window_frames_++;
-                uint64_t current_ns = did_sleep ? get_monotonic_ns() : now_ns;
-
-                // update overlay metrics window every 500ms
-                uint64_t window_elapsed_ns = current_ns - fps_window_start_ns_;
-                if (window_elapsed_ns >= 500000000ULL) {
-                    double elapsed_sec = static_cast<double>(window_elapsed_ns) / 1e9;
-                    current_calculated_fps_ = static_cast<double>(fps_window_frames_) / elapsed_sec;
-                    current_frame_time_ms_ = (current_calculated_fps_ > 0.0) ? (1000.0 / current_calculated_fps_) : 0.0;
-                    fps_window_frames_ = 0;
-                    fps_window_start_ns_ = current_ns;
-                }
-
-                if (current_calculated_fps_ == 0.0 && frame_delta_ns > 0) {
-                    report_fps = 1000000000.0 / static_cast<double>(frame_delta_ns);
-                    report_ft_ms = static_cast<double>(frame_delta_ns) / 1e6;
-                } else {
-                    report_fps = current_calculated_fps_;
-                    report_ft_ms = current_frame_time_ms_;
-                }
-
-                if (current_ns >= last_log_ns_ + 2000000000ULL) {
-                    if (is_enabled) {
-                        double elapsed_sec = static_cast<double>(current_ns - last_log_ns_) / 1e9;
-                        double actual_fps = static_cast<double>(frame_count_) / elapsed_sec;
-                        LOGD("pacing active: ~%.1f fps (target: %u fps, frames: %llu)",
-                             actual_fps, cur_target, static_cast<unsigned long long>(frame_count_));
-                    }
-                    frame_count_ = 0;
-                    last_log_ns_ = current_ns;
-                }
             }
+        }
+    }
+
+    // sleep outside mutex_ so other threads are never blocked during frame pacing
+    if (sleep_target_ns > 0) {
+        sleep_until_ns(sleep_target_ns);
+    }
+
+    if (account_frame) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        frame_count_++;
+        fps_window_frames_++;
+        uint64_t current_ns = (sleep_target_ns > 0) ? get_monotonic_ns() : now_ns;
+
+        // update overlay metrics window every 500ms
+        uint64_t window_elapsed_ns = (current_ns > fps_window_start_ns_) ? (current_ns - fps_window_start_ns_) : 0;
+        if (window_elapsed_ns >= 500000000ULL) {
+            double elapsed_sec = static_cast<double>(window_elapsed_ns) / 1e9;
+            current_calculated_fps_ = static_cast<double>(fps_window_frames_) / elapsed_sec;
+            current_frame_time_ms_ = (current_calculated_fps_ > 0.0) ? (1000.0 / current_calculated_fps_) : 0.0;
+            fps_window_frames_ = 0;
+            fps_window_start_ns_ = current_ns;
+        }
+
+        if (current_calculated_fps_ == 0.0 && frame_delta_ns > 0) {
+            report_fps = 1000000000.0 / static_cast<double>(frame_delta_ns);
+            report_ft_ms = static_cast<double>(frame_delta_ns) / 1e6;
+        } else {
+            report_fps = current_calculated_fps_;
+            report_ft_ms = current_frame_time_ms_;
+        }
+
+        if (current_ns >= last_log_ns_ + 2000000000ULL) {
+            if (is_enabled) {
+                double elapsed_sec = static_cast<double>(current_ns - last_log_ns_) / 1e9;
+                double actual_fps = static_cast<double>(frame_count_) / elapsed_sec;
+                LOGD("pacing active: ~%.1f fps (target: %u fps, frames: %llu)",
+                     actual_fps, cur_target, static_cast<unsigned long long>(frame_count_));
+            }
+            frame_count_ = 0;
+            last_log_ns_ = current_ns;
         }
     }
 

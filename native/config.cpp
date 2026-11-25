@@ -8,6 +8,7 @@
 #include <sstream>
 #if defined(_WIN32)
 #include <io.h>
+#include <process.h>
 #include <thread>
 #else
 #include <unistd.h>
@@ -75,6 +76,35 @@ uint64_t parse_cores_mask(const char *cores_str) {
         }
     }
     return mask;
+}
+
+std::string format_cores_list(uint64_t mask) {
+    if (mask == 0)
+        return "";
+
+    std::string out;
+    int i = 0;
+    while (i < 64) {
+        if ((mask & (1ULL << static_cast<unsigned int>(i))) == 0) {
+            ++i;
+            continue;
+        }
+        int start = i;
+        while (i + 1 < 64 && (mask & (1ULL << static_cast<unsigned int>(i + 1))) != 0) {
+            ++i;
+        }
+        int end = i;
+        if (!out.empty()) {
+            out.push_back(',');
+        }
+        if (start == end) {
+            out += std::to_string(start);
+        } else {
+            out += std::to_string(start) + "-" + std::to_string(end);
+        }
+        ++i;
+    }
+    return out;
 }
 
 int count_mask_cores(uint64_t mask) {
@@ -582,24 +612,40 @@ bool ConfigManager::save_to_file(const std::string &path) {
 
     if (!json_out) return false;
 
-    // atomic file write using temp file and rename
-    std::string tmp_path = path + ".tmp";
+    // atomic file write using PID-scoped temp file, full error checks, and rename
+#if defined(_WIN32)
+    int pid = _getpid();
+#else
+    int pid = static_cast<int>(getpid());
+#endif
+    std::string tmp_path = path + ".tmp." + std::to_string(pid);
     FILE *fp = fopen(tmp_path.c_str(), "w");
     if (!fp) {
         free(json_out);
         return false;
     }
-    fputs(json_out, fp);
-    fflush(fp);
+
+    bool write_ok = (fputs(json_out, fp) != EOF) && (fflush(fp) == 0);
+    if (write_ok) {
 #if defined(_WIN32)
-    _commit(_fileno(fp));
+        write_ok = (_commit(_fileno(fp)) == 0);
 #else
-    fsync(fileno(fp));
+        write_ok = (fsync(fileno(fp)) == 0);
 #endif
-    fclose(fp);
+    }
+    if (fclose(fp) != 0) {
+        write_ok = false;
+    }
     free(json_out);
 
-#if defined(_WIN32)
+    if (!write_ok) {
+        remove(tmp_path.c_str());
+        return false;
+    }
+
+#if !defined(_WIN32)
+    chmod(tmp_path.c_str(), 0644);
+#else
     remove(path.c_str());
 #endif
     if (rename(tmp_path.c_str(), path.c_str()) != 0) {

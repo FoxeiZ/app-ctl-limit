@@ -14,12 +14,17 @@ if [ "$BOOTMODE" ] && [ "$KSU" ]; then
     ui_print "! Please uninstall Magisk before installing Zygisk Throttler"
     abort    "*********************************************************"
   fi
+elif [ "$BOOTMODE" ] && [ "$APATCH" ]; then
+  ui_print "- Installing from APatch app"
+  if [ "$APATCH_VER_CODE" ]; then
+    ui_print "- APatch version: $APATCH_VER_CODE"
+  fi
 elif [ "$BOOTMODE" ] && [ "$MAGISK_VER_CODE" ]; then
   ui_print "- Installing from Magisk app"
 else
   ui_print "*********************************************************"
   ui_print "! Install from recovery is not supported"
-  ui_print "! Please install from KernelSU or Magisk app"
+  ui_print "! Please install from KernelSU, APatch, or Magisk app"
   abort    "*********************************************************"
 fi
 
@@ -117,7 +122,10 @@ mkdir -p "$MODPATH/system/etc"
 if [ -f "/system/etc/public.libraries.txt" ]; then
   cp /system/etc/public.libraries.txt "$MODPATH/system/etc/public.libraries.txt"
   if ! grep -q "libshadowhook_nothing.so" "$MODPATH/system/etc/public.libraries.txt"; then
-    echo "libshadowhook_nothing.so nopreload" >> "$MODPATH/system/etc/public.libraries.txt"
+    if [ -s "$MODPATH/system/etc/public.libraries.txt" ] && [ -n "$(tail -c 1 "$MODPATH/system/etc/public.libraries.txt")" ]; then
+      printf '\n' >> "$MODPATH/system/etc/public.libraries.txt"
+    fi
+    printf '%s\n' "libshadowhook_nothing.so nopreload" >> "$MODPATH/system/etc/public.libraries.txt"
   fi
 fi
 
