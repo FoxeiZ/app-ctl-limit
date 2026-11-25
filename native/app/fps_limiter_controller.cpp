@@ -223,10 +223,12 @@ void FpsLimiterController::pace_frame() {
                 }
 
                 if (current_ns >= last_log_ns_ + 2000000000ULL) {
-                    double elapsed_sec = static_cast<double>(current_ns - last_log_ns_) / 1e9;
-                    double actual_fps = static_cast<double>(frame_count_) / elapsed_sec;
-                    LOGI("pacing active: ~%.1f fps (target: %u fps, frames: %llu)",
-                         actual_fps, cur_target, static_cast<unsigned long long>(frame_count_));
+                    if (is_enabled) {
+                        double elapsed_sec = static_cast<double>(current_ns - last_log_ns_) / 1e9;
+                        double actual_fps = static_cast<double>(frame_count_) / elapsed_sec;
+                        LOGD("pacing active: ~%.1f fps (target: %u fps, frames: %llu)",
+                             actual_fps, cur_target, static_cast<unsigned long long>(frame_count_));
+                    }
                     frame_count_ = 0;
                     last_log_ns_ = current_ns;
                 }

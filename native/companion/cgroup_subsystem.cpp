@@ -117,9 +117,17 @@ bool CgroupSubsystem::setup_v1_hierarchy(const std::string &pkg, uint32_t quota_
 }
 
 bool CgroupSubsystem::attach_pid(const std::string &pkg, int pid) {
-    std::string target_file = base_path_ + "/" + pkg + (is_v2_ ? "/cgroup.procs" : "/tasks");
+    std::string app_dir = base_path_ + "/" + pkg;
     std::string pid_str = std::to_string(pid);
+    std::string target_file = app_dir + "/cgroup.procs";
     if (!write_file(target_file, pid_str)) {
+        if (!is_v2_) {
+            target_file = app_dir + "/tasks";
+            if (write_file(target_file, pid_str)) {
+                LOGI("attached pid %d to %s", pid, target_file.c_str());
+                return true;
+            }
+        }
         LOGE("failed to attach pid %d to %s", pid, target_file.c_str());
         return false;
     }
@@ -140,8 +148,10 @@ bool CgroupSubsystem::unthrottle_process(int pid, const std::string &pkg) {
         // reset cfs quota to unthrottled and restore standard shares
         write_file(app_dir + "/cpu.cfs_quota_us", "-1");
         write_file(app_dir + "/cpu.shares", "1024");
-        // move process back to root cpuctl
-        write_file("/dev/cpuctl/tasks", pid_str);
+        // move entire thread group back to root cpuctl
+        if (!write_file("/dev/cpuctl/cgroup.procs", pid_str)) {
+            write_file("/dev/cpuctl/tasks", pid_str);
+        }
     }
 
     LOGI("unthrottled pid %d from cgroup quota for %s", pid, pkg.c_str());
@@ -150,7 +160,8 @@ bool CgroupSubsystem::unthrottle_process(int pid, const std::string &pkg) {
 
 bool CgroupSubsystem::apply_to_process(int pid, const AppConfig &config) {
     if (!config.cpu_quota.enabled) {
-        return unthrottle_process(pid, config.package_name);
+        // leave process in Android's native cgroup when quota throttling is disabled
+        return true;
     }
 
     const std::string &pkg = config.package_name;

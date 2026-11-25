@@ -9,12 +9,15 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <algorithm>
+#include <android/api-level.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <cmath>
 #include <dlfcn.h>
 #include <fstream>
 #include <sstream>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_android.h>
 
@@ -351,7 +354,10 @@ void *hooked_setDestinationFrame(void *this_ptr, const void *sc, const AndroidRe
     if (cfg.enabled && (cfg.mode == ResolutionMode::AUTO || cfg.mode == ResolutionMode::BUFFER)) {
         int32_t orig_w = ResolutionController::instance().get_orig_width();
         int32_t orig_h = ResolutionController::instance().get_orig_height();
-        if (orig_w > 0 && orig_h > 0 && w > 0 && h > 0 && (w < orig_w || h < orig_h)) {
+        // only expand surfaces that match the downscaled render target so dialogs/PIP/IME stay untouched
+        if (orig_w > 0 && orig_h > 0 &&
+            ResolutionController::instance().is_target_dimension_approx(w, h, 2) &&
+            (w < orig_w || h < orig_h)) {
             static std::atomic<uint64_t> s_log_count { 0 };
             uint64_t c = s_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
             if (c <= 5 || c % 60 == 0) {
@@ -475,11 +481,26 @@ int32_t ResolutionController::get_orig_height() const {
 }
 
 void ResolutionController::record_max_dimensions(int32_t w, int32_t h) {
+    if (w <= 0 || h <= 0)
+        return;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (w > orig_w_)
+    if (orig_w_ == 0 || orig_h_ == 0) {
         orig_w_ = w;
-    if (h > orig_h_)
         orig_h_ = h;
+        return;
+    }
+    // reset base pair on portrait/landscape orientation flip instead of merging into a square
+    bool prev_landscape = (orig_w_ > orig_h_);
+    bool next_landscape = (w > h);
+    if (prev_landscape != next_landscape) {
+        orig_w_ = w;
+        orig_h_ = h;
+        return;
+    }
+    if (w >= orig_w_ && h >= orig_h_) {
+        orig_w_ = w;
+        orig_h_ = h;
+    }
 }
 
 void ResolutionController::set_active_dimensions(int32_t w, int32_t h) {
@@ -501,6 +522,13 @@ int32_t ResolutionController::get_active_height() const {
 bool ResolutionController::is_target_dimension(int32_t w, int32_t h) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return (scaled_w_ > 0 && w == scaled_w_ && scaled_h_ > 0 && h == scaled_h_);
+}
+
+bool ResolutionController::is_target_dimension_approx(int32_t w, int32_t h, int32_t tolerance) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (scaled_w_ <= 0 || scaled_h_ <= 0)
+        return false;
+    return std::abs(w - scaled_w_) <= tolerance && std::abs(h - scaled_h_) <= tolerance;
 }
 
 void ResolutionController::filter_surface_query(int32_t attribute, int32_t *value) {
@@ -596,10 +624,11 @@ void ResolutionController::reload_config_from_file() {
         pkg = package_name_;
     }
 
-    std::string path = "/data/data/" + pkg + "/cache/throttler_overlay.json";
+    uint32_t user_id = static_cast<uint32_t>(getuid()) / 100000U;
+    std::string path = "/data/user/" + std::to_string(user_id) + "/" + pkg + "/cache/throttler_overlay.json";
     std::ifstream f(path);
     if (!f.is_open()) {
-        path = "/data/user/0/" + pkg + "/cache/throttler_overlay.json";
+        path = "/data/data/" + pkg + "/cache/throttler_overlay.json";
         f.open(path);
     }
     if (!f.is_open())
@@ -773,25 +802,31 @@ void ResolutionController::install_hooks() {
         LOGI("resolved Surface::setScalingMode: %p", s_surface_setScalingMode);
     }
 
-    reg.hook_symbol("libgui.so",
-                    "_ZN7android21SurfaceComposerClient11Transaction19setDestinationFrameERKNS_2spINS_14SurfaceControlEEERKNS_4RectE",
-                    reinterpret_cast<void *>(hooked_setDestinationFrame),
-                    reinterpret_cast<void **>(&orig_setDestinationFrame));
+    int api_level = android_get_device_api_level();
+    if (api_level >= 31) {
+        LOGI("installing BLAST libgui hooks for Android API %d", api_level);
+        reg.hook_symbol("libgui.so",
+                        "_ZN7android21SurfaceComposerClient11Transaction19setDestinationFrameERKNS_2spINS_14SurfaceControlEEERKNS_4RectE",
+                        reinterpret_cast<void *>(hooked_setDestinationFrame),
+                        reinterpret_cast<void **>(&orig_setDestinationFrame));
 
-    reg.hook_symbol("libgui.so",
-                    "_ZN7android16BLASTBufferQueueC1ERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEb",
-                    reinterpret_cast<void *>(hooked_bbq_ctor_c1),
-                    reinterpret_cast<void **>(&orig_bbq_ctor_c1));
+        reg.hook_symbol("libgui.so",
+                        "_ZN7android16BLASTBufferQueueC1ERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEb",
+                        reinterpret_cast<void *>(hooked_bbq_ctor_c1),
+                        reinterpret_cast<void **>(&orig_bbq_ctor_c1));
 
-    reg.hook_symbol("libgui.so",
-                    "_ZN7android16BLASTBufferQueueC2ERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEb",
-                    reinterpret_cast<void *>(hooked_bbq_ctor_c2),
-                    reinterpret_cast<void **>(&orig_bbq_ctor_c2));
+        reg.hook_symbol("libgui.so",
+                        "_ZN7android16BLASTBufferQueueC2ERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEb",
+                        reinterpret_cast<void *>(hooked_bbq_ctor_c2),
+                        reinterpret_cast<void **>(&orig_bbq_ctor_c2));
 
-    reg.hook_symbol("libgui.so",
-                    "_ZN7android16BLASTBufferQueue6updateERKNS_2spINS_14SurfaceControlEEEjji",
-                    reinterpret_cast<void *>(hooked_bbq_update),
-                    reinterpret_cast<void **>(&orig_bbq_update));
+        reg.hook_symbol("libgui.so",
+                        "_ZN7android16BLASTBufferQueue6updateERKNS_2spINS_14SurfaceControlEEEjji",
+                        reinterpret_cast<void *>(hooked_bbq_update),
+                        reinterpret_cast<void **>(&orig_bbq_update));
+    } else {
+        LOGI("skipping BLAST libgui hooks on Android API %d (< 31)", api_level);
+    }
 
     // hook nativewindow in libnativewindow.so
     reg.hook_symbol("libnativewindow.so", "ANativeWindow_setBuffersGeometry",

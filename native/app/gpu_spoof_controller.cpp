@@ -23,7 +23,6 @@ namespace throttler {
 namespace {
 
 using GlGetStringFn = const GLubyte *(*)(GLenum);
-using GlGetStringiFn = const GLubyte *(*)(GLenum, GLuint);
 using VkGetPhysDevPropsFn = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
 using VkGetPhysDevProps2Fn = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
 using VkGetPhysDevProps2KhrFn = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2KHR *);
@@ -31,8 +30,6 @@ using VkGetPhysDevProps2KhrFn = void (*)(VkPhysicalDevice, VkPhysicalDevicePrope
 GlGetStringFn orig_gles2_glGetString = nullptr;
 GlGetStringFn orig_gles3_glGetString = nullptr;
 GlGetStringFn orig_gles1_glGetString = nullptr;
-GlGetStringiFn orig_gles2_glGetStringi = nullptr;
-GlGetStringiFn orig_gles3_glGetStringi = nullptr;
 
 std::atomic<VkGetPhysDevPropsFn> s_orig_vkGetPhysicalDeviceProperties { nullptr };
 std::atomic<VkGetPhysDevProps2Fn> s_orig_vkGetPhysicalDeviceProperties2 { nullptr };
@@ -93,14 +90,6 @@ const GLubyte *hooked_gles3_glGetString(GLenum name) {
 
 const GLubyte *hooked_gles1_glGetString(GLenum name) {
     return handle_glGetString(name, orig_gles1_glGetString);
-}
-
-const GLubyte *hooked_gles2_glGetStringi(GLenum name, GLuint index) {
-    return orig_gles2_glGetStringi ? orig_gles2_glGetStringi(name, index) : nullptr;
-}
-
-const GLubyte *hooked_gles3_glGetStringi(GLenum name, GLuint index) {
-    return orig_gles3_glGetStringi ? orig_gles3_glGetStringi(name, index) : nullptr;
 }
 
 void apply_spoof_to_vk_properties(VkPhysicalDeviceProperties *pProperties) {
@@ -221,16 +210,10 @@ void GpuSpoofController::install_hooks() {
     reg.hook_symbol("libGLESv2.so", "glGetString",
                     reinterpret_cast<void *>(hooked_gles2_glGetString),
                     reinterpret_cast<void **>(&orig_gles2_glGetString));
-    reg.hook_symbol("libGLESv2.so", "glGetStringi",
-                    reinterpret_cast<void *>(hooked_gles2_glGetStringi),
-                    reinterpret_cast<void **>(&orig_gles2_glGetStringi));
 
     reg.hook_symbol("libGLESv3.so", "glGetString",
                     reinterpret_cast<void *>(hooked_gles3_glGetString),
                     reinterpret_cast<void **>(&orig_gles3_glGetString));
-    reg.hook_symbol("libGLESv3.so", "glGetStringi",
-                    reinterpret_cast<void *>(hooked_gles3_glGetStringi),
-                    reinterpret_cast<void **>(&orig_gles3_glGetStringi));
 
     reg.hook_symbol("libGLESv1_CM.so", "glGetString",
                     reinterpret_cast<void *>(hooked_gles1_glGetString),

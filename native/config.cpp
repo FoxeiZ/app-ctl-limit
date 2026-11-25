@@ -38,12 +38,18 @@ uint64_t parse_cores_mask(const char *cores_str) {
         long last = start;
         if (*p == '-') {
             p++;
-            last = strtol(p, &end, 10);
-            p = end;
+            char *range_end = nullptr;
+            last = strtol(p, &range_end, 10);
+            if (range_end == p) break;
+            p = range_end;
         }
 
-        for (long c = start; c <= last && c < 64; ++c) {
-            mask |= (1ULL << c);
+        if (start < 0 || start >= 64 || last < start) {
+            continue;
+        }
+        long clamped_last = std::min(last, 63L);
+        for (long c = start; c <= clamped_last; ++c) {
+            mask |= (1ULL << static_cast<unsigned int>(c));
         }
     }
     return mask;
@@ -56,6 +62,14 @@ int count_mask_cores(uint64_t mask) {
         mask >>= 1;
     }
     return count > 0 ? count : 4;
+}
+
+int get_effective_core_count(const AffinityConfig &affinity) {
+    if (affinity.enabled && affinity.mask != 0) {
+        return count_mask_cores(affinity.mask);
+    }
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    return (online > 0) ? static_cast<int>(online) : 4;
 }
 
 uint32_t calculate_quota_us(uint32_t period_us, uint32_t utilization_percent, int num_cores) {
@@ -144,7 +158,8 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
         cJSON *en = cJSON_GetObjectItem(fps, "enabled");
         cfg.fps_limit.enabled = en ? cJSON_IsTrue(en) : defaults.fps_limit.enabled;
         cJSON *val = cJSON_GetObjectItem(fps, "target_fps");
-        cfg.fps_limit.target_fps = val ? val->valueint : defaults.fps_limit.target_fps;
+        int parsed_fps = val ? val->valueint : static_cast<int>(defaults.fps_limit.target_fps);
+        cfg.fps_limit.target_fps = static_cast<uint32_t>(std::max(1, parsed_fps));
     } else {
         cfg.fps_limit = defaults.fps_limit;
     }
@@ -171,14 +186,16 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
         cJSON *en = cJSON_GetObjectItem(quota, "enabled");
         cfg.cpu_quota.enabled = en ? cJSON_IsTrue(en) : defaults.cpu_quota.enabled;
         cJSON *util = cJSON_GetObjectItem(quota, "utilization_percent");
-        cfg.cpu_quota.utilization_percent = util ? util->valueint : defaults.cpu_quota.utilization_percent;
+        int parsed_util = util ? util->valueint : static_cast<int>(defaults.cpu_quota.utilization_percent);
+        cfg.cpu_quota.utilization_percent = static_cast<uint32_t>(std::clamp(parsed_util, 1, 100));
         cJSON *period = cJSON_GetObjectItem(quota, "period_us");
-        cfg.cpu_quota.period_us = period ? period->valueint : defaults.cpu_quota.period_us;
+        int parsed_period = period ? period->valueint : static_cast<int>(defaults.cpu_quota.period_us);
+        cfg.cpu_quota.period_us = static_cast<uint32_t>(std::max(1000, parsed_period));
     } else {
         cfg.cpu_quota = defaults.cpu_quota;
     }
 
-    int cores = count_mask_cores(cfg.affinity.mask);
+    int cores = get_effective_core_count(cfg.affinity);
     cfg.cpu_quota.quota_us = calculate_quota_us(cfg.cpu_quota.period_us, cfg.cpu_quota.utilization_percent, cores);
 
     // overlay
@@ -250,50 +267,51 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
         cfg.gpu_spoof.enabled = en ? cJSON_IsTrue(en) : defaults.gpu_spoof.enabled;
 
         cJSON *preset = cJSON_GetObjectItem(gpu, "preset");
+        bool preset_applied = false;
         if (preset && preset->valuestring) {
-            get_gpu_preset(preset->valuestring, cfg.gpu_spoof);
+            preset_applied = get_gpu_preset(preset->valuestring, cfg.gpu_spoof);
             if (en) cfg.gpu_spoof.enabled = cJSON_IsTrue(en);
         }
 
         cJSON *vendor = cJSON_GetObjectItem(gpu, "vendor");
         if (vendor && vendor->valuestring) {
             strlcpy(cfg.gpu_spoof.vendor, vendor->valuestring, sizeof(cfg.gpu_spoof.vendor));
-        } else if (!preset) {
+        } else if (!preset_applied) {
             strlcpy(cfg.gpu_spoof.vendor, defaults.gpu_spoof.vendor, sizeof(cfg.gpu_spoof.vendor));
         }
 
         cJSON *renderer = cJSON_GetObjectItem(gpu, "renderer");
         if (renderer && renderer->valuestring) {
             strlcpy(cfg.gpu_spoof.renderer, renderer->valuestring, sizeof(cfg.gpu_spoof.renderer));
-        } else if (!preset) {
+        } else if (!preset_applied) {
             strlcpy(cfg.gpu_spoof.renderer, defaults.gpu_spoof.renderer, sizeof(cfg.gpu_spoof.renderer));
         }
 
         cJSON *ver = cJSON_GetObjectItem(gpu, "version");
         if (ver && ver->valuestring) {
             strlcpy(cfg.gpu_spoof.version, ver->valuestring, sizeof(cfg.gpu_spoof.version));
-        } else if (!preset) {
+        } else if (!preset_applied) {
             strlcpy(cfg.gpu_spoof.version, defaults.gpu_spoof.version, sizeof(cfg.gpu_spoof.version));
         }
 
         cJSON *ext = cJSON_GetObjectItem(gpu, "extensions");
         if (ext && ext->valuestring) {
             strlcpy(cfg.gpu_spoof.extensions, ext->valuestring, sizeof(cfg.gpu_spoof.extensions));
-        } else if (!preset) {
+        } else if (!preset_applied) {
             strlcpy(cfg.gpu_spoof.extensions, defaults.gpu_spoof.extensions, sizeof(cfg.gpu_spoof.extensions));
         }
 
         cJSON *model = cJSON_GetObjectItem(gpu, "device_model");
         if (model && model->valuestring) {
             strlcpy(cfg.gpu_spoof.device_model, model->valuestring, sizeof(cfg.gpu_spoof.device_model));
-        } else if (!preset) {
+        } else if (!preset_applied) {
             strlcpy(cfg.gpu_spoof.device_model, defaults.gpu_spoof.device_model, sizeof(cfg.gpu_spoof.device_model));
         }
 
         cJSON *mfg = cJSON_GetObjectItem(gpu, "device_manufacturer");
         if (mfg && mfg->valuestring) {
             strlcpy(cfg.gpu_spoof.device_manufacturer, mfg->valuestring, sizeof(cfg.gpu_spoof.device_manufacturer));
-        } else if (!preset) {
+        } else if (!preset_applied) {
             strlcpy(cfg.gpu_spoof.device_manufacturer, defaults.gpu_spoof.device_manufacturer, sizeof(cfg.gpu_spoof.device_manufacturer));
         }
     } else {
@@ -384,7 +402,8 @@ bool ConfigManager::load_from_file(const std::string &path, bool force) {
         return false;
     }
 
-    if (!force && st.st_mtime == last_mtime_) {
+    FileStamp stamp { st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_ino, true };
+    if (!force && stamp == last_stamp_) {
         return true;
     }
 
@@ -404,7 +423,7 @@ bool ConfigManager::load_from_file(const std::string &path, bool force) {
     }
 
     config_.apps.clear();
-    last_mtime_ = st.st_mtime;
+    last_stamp_ = stamp;
 
     // parse defaults
     AppConfig base_defaults;
@@ -552,7 +571,7 @@ bool ConfigManager::save_to_file(const std::string &path) {
 
     struct stat st;
     if (stat(path.c_str(), &st) == 0) {
-        last_mtime_ = st.st_mtime;
+        last_stamp_ = { st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_ino, true };
     }
     return true;
 }

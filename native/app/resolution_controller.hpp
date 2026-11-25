@@ -37,6 +37,7 @@ public:
     int32_t get_active_width() const;
     int32_t get_active_height() const;
     bool is_target_dimension(int32_t w, int32_t h) const;
+    bool is_target_dimension_approx(int32_t w, int32_t h, int32_t tolerance = 2) const;
 
     void schedule_reload();
     void on_frame();

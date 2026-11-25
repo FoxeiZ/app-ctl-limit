@@ -76,7 +76,8 @@ bool CpusetSubsystem::apply_to_process(int pid, const AppConfig &config) {
         return true;
     }
     if (!config.affinity.enabled) {
-        return unthrottle_process(pid, config.package_name);
+        // leave process in Android's native cpuset when affinity pinning is disabled
+        return true;
     }
 
     const std::string &pkg = config.package_name;
