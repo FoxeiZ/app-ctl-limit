@@ -1,9 +1,11 @@
 #ifndef ZYGISK_THROTTLER_JNI_UTILS_HPP
 #define ZYGISK_THROTTLER_JNI_UTILS_HPP
 
+#include "../thirdparty/cJSON/cJSON.h"
 #include <cstddef>
 #include <cstdint>
 #include <jni.h>
+#include <string>
 
 namespace throttler {
 
@@ -50,6 +52,9 @@ jclass load_in_memory_dex_class(JNIEnv *env, const uint8_t *dex_bytes, size_t de
 
 // returns a local ref to the current foreground Activity (caller must DeleteLocalRef)
 jobject get_foreground_activity(JNIEnv *env);
+
+// reads and parses throttler_overlay.json from the current Android user's app cache dir (caller owns cJSON*)
+cJSON *read_app_cache_json(const std::string &package_name);
 
 } // namespace jni_utils
 

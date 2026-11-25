@@ -18,9 +18,6 @@ public:
     void shutdown() override;
 
     void on_frame(double actual_fps, double frame_time_ms, uint32_t target_fps);
-    void schedule_reload() { pending_reload_.store(true, std::memory_order_release); }
-    bool has_pending_reload() const { return pending_reload_.load(std::memory_order_acquire); }
-    void set_enabled(bool enabled);
     bool is_enabled() const { return enabled_.load(std::memory_order_acquire); }
 
 private:
@@ -32,7 +29,6 @@ private:
     OverlayConfig config_;
     std::string package_name_;
     uint64_t last_update_ns_ = 0;
-    std::atomic<bool> pending_reload_ { false };
 
     jclass overlay_class_ = nullptr;
     jmethodID configure_mid_ = nullptr;

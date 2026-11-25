@@ -109,12 +109,12 @@ e:/dev/projects/app-ctl-limit/
 | **cJSON** | [DaveGamble/cJSON](https://github.com/DaveGamble/cJSON) | Git submodule (`native/thirdparty/cJSON`) | High-speed ANSI C JSON parsing and atomic file serialization |
 | **Linux Cgroups** | Cgroup v2 (`/sys/fs/cgroup`) & v1 (`/dev/cpuctl`) | Native sysfs writes via companion daemon | Hard CPU CFS quota and bandwidth limits |
 | **Linux Cpusets** | `/dev/cpuset/zygisk_throttler/<pkg>` | Native sysfs writes via companion daemon | Kernel-level CPU core pinning |
-| **Graphics APIs** | Khronos EGL (`libEGL.so`) & Vulkan (`libvulkan.so`) | NDK system stubs | Intercepting `eglSwapBuffers` and `vkQueuePresentKHR` |
+| **Graphics APIs** | Khronos EGL (`libEGL.so`) & Vulkan (`libvulkan.so`) | NDK headers only (runtime-hooked via ShadowHook; not linked in `DT_NEEDED`) | Intercepting `eglSwapBuffers` and `vkQueuePresentKHR` without eagerly loading vendor drivers |
 | **ShadowHook Helper** | `libshadowhook_nothing.so` | Native CMake target from submodule source | Dynamically probes Bionic linker `soinfo` offsets without hardcoding |
 
 ### Dependency Management & Linkage Rules
 - **Official Git Submodules**: All external libraries must remain tracked via Git submodules under `native/thirdparty/`. Do not vendor unmanaged copies.
-- **Static Linking**: Third-party libraries (`shadowhook_static`, `cjson_static`) must be compiled as static archives and linked directly into `libzygisk_throttler.so` and `zctl`. Output binaries must remain standalone with no external `.so` dependencies beyond Android platform stubs (`liblog`, `libEGL`, `libvulkan`, `libdl`).
+- **Static Linking**: Third-party libraries (`shadowhook_static`, `cjson_static`) must be compiled as static archives and linked directly into `libzygisk_throttler.so` and `zctl`. Output binaries must remain standalone with no external `.so` dependencies beyond core Android platform libraries (`liblog`, `libdl`, `libm`, `libc`); never link `libEGL.so` or `libvulkan.so` directly into `libzygisk_throttler.so`.
 
 ---
 
@@ -185,7 +185,7 @@ e:/dev/projects/app-ctl-limit/
 
 ### Rule 2: Strict Selective Hooking (Bootloop Prevention)
 - Universal hooking is strictly prohibited. Never hook all processes or install hooks before verifying that a process is an explicitly configured target.
-- System UIDs (`uid < 10000`) must be rejected immediately in `preAppSpecialize` by setting `api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY)` and returning.
+- System and isolated UIDs (`uid % 100000 < 10000` or `> 19999`) must be rejected immediately in `preAppSpecialize` by setting `api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY)` and returning.
 - System Server (`preServerSpecialize`) must always unload via `api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY)`.
 - The module must query the companion daemon for each app; if the package is not explicitly present in `config.json` with active throttling, it must immediately call `DLCLOSE_MODULE_LIBRARY` and exit.
 - Defaults in `config.json` provide fallback settings for configured apps only; they must never act as a wildcard for unlisted applications.

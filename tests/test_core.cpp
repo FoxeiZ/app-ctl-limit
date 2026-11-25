@@ -41,16 +41,24 @@ void test_parse_cores_mask() {
     EXPECT_EQ(parse_cores_mask("64-70"), 0ULL);
     EXPECT_EQ(parse_cores_mask("0-"), 0ULL);
 
+    EXPECT_EQ(count_mask_cores(0ULL), 0);
     EXPECT_EQ(count_mask_cores(0x0FULL), 4);
     EXPECT_EQ(count_mask_cores(0xFFULL), 8);
+    EXPECT_EQ(format_cores_list(0ULL), "");
+    EXPECT_EQ(format_cores_list(0x0FULL), "0-3");
+    EXPECT_EQ(format_cores_list(0xF0ULL), "4-7");
+    EXPECT_EQ(format_cores_list(0x15ULL), "0,2,4");
+    EXPECT_EQ(format_cores_list(0xF3ULL), "0-1,4-7");
     EXPECT_EQ(calculate_quota_us(100000, 50, 4), 200000U);
 }
 
 void test_gpu_presets() {
     GpuSpoofConfig cfg {};
+    std::strncpy(cfg.extensions, "GL_STALE_EXT", sizeof(cfg.extensions) - 1);
     EXPECT_TRUE(get_gpu_preset("adreno-750", cfg));
     EXPECT_EQ(std::string(cfg.vendor), "Qualcomm");
     EXPECT_EQ(std::string(cfg.renderer), "Adreno (TM) 750");
+    EXPECT_EQ(std::string(cfg.extensions), "");
 
     GpuSpoofConfig bad {};
     EXPECT_TRUE(!get_gpu_preset("nonexistent-gpu", bad));
@@ -112,12 +120,21 @@ void test_config_roundtrip_and_edge_cases() {
             "apps": {
                 "com.test.badpreset": {
                     "gpu_spoof": { "enabled": true, "preset": "does-not-exist" }
+                },
+                "com.test.preset_disabled": {
+                    "gpu_spoof": { "preset": "adreno-750" }
+                },
+                "com.test.malformed": {
+                    "fps_limit": { "enabled": true, "target_fps": "not-a-number" },
+                    "resolution": { "enabled": true, "scale": -2.5, "fixed_width": -100, "fixed_height": -200 },
+                    "texture": { "enabled": true, "downscale_factor": -4, "max_dimension": -512 }
                 }
             }
         })";
     }
 
-    EXPECT_TRUE(mgr.load_from_file(preset_file.string(), true));
+    // loading a distinct path without force=true must not false-hit on previous file stamp
+    EXPECT_TRUE(mgr.load_from_file(preset_file.string(), false));
     auto bad_preset_app = mgr.find_app_config("com.test.badpreset");
     EXPECT_TRUE(bad_preset_app.has_value());
     if (bad_preset_app.has_value()) {
@@ -125,6 +142,24 @@ void test_config_roundtrip_and_edge_cases() {
         EXPECT_EQ(std::string(bad_preset_app->gpu_spoof.renderer), "DefaultGPU");
         EXPECT_TRUE(bad_preset_app->fps_limit.target_fps >= 1U);
         EXPECT_TRUE(bad_preset_app->cpu_quota.period_us >= 1000U);
+    }
+
+    auto preset_disabled = mgr.find_app_config("com.test.preset_disabled");
+    EXPECT_TRUE(preset_disabled.has_value());
+    if (preset_disabled.has_value()) {
+        EXPECT_TRUE(!preset_disabled->gpu_spoof.enabled);
+        EXPECT_EQ(std::string(preset_disabled->gpu_spoof.renderer), "Adreno (TM) 750");
+    }
+
+    auto malformed = mgr.find_app_config("com.test.malformed");
+    EXPECT_TRUE(malformed.has_value());
+    if (malformed.has_value()) {
+        EXPECT_TRUE(malformed->fps_limit.target_fps >= 1U);
+        EXPECT_TRUE(malformed->resolution.scale >= 0.05f && malformed->resolution.scale <= 1.0f);
+        EXPECT_EQ(malformed->resolution.fixed_width, 0);
+        EXPECT_EQ(malformed->resolution.fixed_height, 0);
+        EXPECT_EQ(malformed->texture.downscale_factor, 1);
+        EXPECT_EQ(malformed->texture.max_dimension, 0U);
     }
 
     EXPECT_TRUE(mgr.remove_app_config("com.test.badpreset"));
@@ -179,11 +214,55 @@ void test_cli_command_parser() {
     std::vector<char *> argv_dup;
     for (auto &s : args_dup) argv_dup.push_back(s.data());
     EXPECT_EQ(root.execute(static_cast<int>(argv_dup.size()), argv_dup.data(), 1), 1);
+
+    // OPTIONAL flag before positional package name must NOT swallow the package
+    std::string opt_pkg;
+    std::string opt_enable;
+    std::string opt_tmpl;
+    Command opt_root("zctl", "root");
+    Command opt_sub("cpu", "cpu", [&](const ParsedArgs &args) {
+        opt_pkg = args.package().value_or(args.positionals().empty() ? "" : args.positionals().front());
+        opt_enable = args.get_or("--enable", "");
+        opt_tmpl = args.get_or("--template", "");
+        return 0;
+    });
+    opt_sub.add_option({ "--package", "-p", "pkg", OptionType::REQUIRED, "<pkg>" });
+    opt_sub.add_option({ "--enable", "", "enable", OptionType::OPTIONAL, "[cores]" });
+    opt_sub.add_option({ "--template", "", "tmpl", OptionType::REQUIRED, "<str>" });
+    opt_root.add_subcommand(std::move(opt_sub));
+
+    std::vector<std::string> args_opt_pkg = { "zctl", "cpu", "--enable", "com.example.game" };
+    std::vector<char *> argv_opt_pkg;
+    for (auto &s : args_opt_pkg) argv_opt_pkg.push_back(s.data());
+    EXPECT_EQ(opt_root.execute(static_cast<int>(argv_opt_pkg.size()), argv_opt_pkg.data(), 1), 0);
+    EXPECT_EQ(opt_pkg, "com.example.game");
+    EXPECT_EQ(opt_enable, "true");
+
+    // OPTIONAL flag with explicit non-package value works for global defaults
+    opt_pkg.clear();
+    opt_enable.clear();
+    std::vector<std::string> args_opt_val = { "zctl", "cpu", "--enable", "0-3" };
+    std::vector<char *> argv_opt_val;
+    for (auto &s : args_opt_val) argv_opt_val.push_back(s.data());
+    EXPECT_EQ(opt_root.execute(static_cast<int>(argv_opt_val.size()), argv_opt_val.data(), 1), 0);
+    EXPECT_EQ(opt_pkg, "");
+    EXPECT_EQ(opt_enable, "0-3");
+
+    // REQUIRED flag accepts values starting with '-' when not a known option
+    opt_pkg.clear();
+    opt_tmpl.clear();
+    std::vector<std::string> args_dash = { "zctl", "cpu", "com.example.game", "--template", "- %fps% FPS" };
+    std::vector<char *> argv_dash;
+    for (auto &s : args_dash) argv_dash.push_back(s.data());
+    EXPECT_EQ(opt_root.execute(static_cast<int>(argv_dash.size()), argv_dash.data(), 1), 0);
+    EXPECT_EQ(opt_pkg, "com.example.game");
+    EXPECT_EQ(opt_tmpl, "- %fps% FPS");
 }
 
 void test_ipc_wire_contracts() {
-    EXPECT_EQ(IPC_VERSION, 4);
+    EXPECT_EQ(IPC_VERSION, 5);
     EXPECT_EQ(sizeof(IpcHeader), 12U);
+    EXPECT_EQ(sizeof(IpcCheckAppReq), 132U);
 }
 
 } // namespace

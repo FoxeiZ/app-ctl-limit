@@ -40,8 +40,16 @@ uv run python build.py -t release zip
 uv run python build.py -t release flash --reboot
 
 # lint and type-check build.py
-uv run ruff check build.py
+uv run ruff check build.py tests/test_build.py
 uv run pyright build.py
+
+# run host Python unit tests
+uv run python -m unittest discover -s tests -p "test_*.py" -v
+
+# build and run host C++20 unit tests
+cmake -S tests -B my_build/host_tests
+cmake --build my_build/host_tests --config Release
+ctest --test-dir my_build/host_tests -C Release --output-on-failure
 ```
 
 Flashable archives are written to `release/`.
