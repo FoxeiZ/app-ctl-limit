@@ -13,6 +13,7 @@ constexpr const char *DEFAULT_CONFIG_PATH = "/data/adb/modules/zygisk_throttler/
 
 uint64_t parse_cores_mask(const char *cores_str);
 int count_mask_cores(uint64_t mask);
+int get_effective_core_count(const AffinityConfig &affinity);
 uint32_t calculate_quota_us(uint32_t period_us, uint32_t utilization_percent, int num_cores);
 
 const char *overlay_alignment_to_str(OverlayAlignment align);
@@ -45,9 +46,20 @@ public:
     void set_defaults(const AppConfig &defaults);
 
 private:
+    struct FileStamp {
+        time_t sec = 0;
+        long nsec = 0;
+        ino_t ino = 0;
+        bool valid = false;
+
+        bool operator==(const FileStamp &other) const {
+            return valid == other.valid && sec == other.sec && nsec == other.nsec && ino == other.ino;
+        }
+    };
+
     ConfigManager() = default;
     mutable std::mutex mutex_;
-    time_t last_mtime_ = 0;
+    FileStamp last_stamp_;
     ThrottlerConfig config_;
 };
 

@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <iomanip>
@@ -18,6 +21,48 @@
 
 using namespace throttler;
 using namespace throttler::cli;
+
+static bool parse_long_arg(const std::string &str, long &out) {
+    if (str.empty())
+        return false;
+    errno = 0;
+    char *end = nullptr;
+    long val = strtol(str.c_str(), &end, 10);
+    if (errno != 0 || end == str.c_str() || *end != '\0')
+        return false;
+    out = val;
+    return true;
+}
+
+static bool parse_ulong_arg(const std::string &str, unsigned long &out) {
+    if (str.empty() || str[0] == '-')
+        return false;
+    errno = 0;
+    char *end = nullptr;
+    unsigned long val = strtoul(str.c_str(), &end, 10);
+    if (errno != 0 || end == str.c_str() || *end != '\0')
+        return false;
+    out = val;
+    return true;
+}
+
+static bool parse_float_arg(const std::string &str, float &out) {
+    if (str.empty())
+        return false;
+    errno = 0;
+    char *end = nullptr;
+    float val = strtof(str.c_str(), &end);
+    if (errno != 0 || end == str.c_str() || *end != '\0' || !std::isfinite(val))
+        return false;
+    out = val;
+    return true;
+}
+
+static std::string format_hex_mask(uint64_t mask) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(mask));
+    return std::string(buf);
+}
 
 static std::vector<int> find_running_pids(const std::string &pkg) {
     std::vector<int> pids;
@@ -40,8 +85,9 @@ static std::vector<int> find_running_pids(const std::string &pkg) {
             char buf[256] = { 0 };
             size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
             fclose(fp);
-            if (n > 0) {
-                if (strncmp(buf, pkg.c_str(), pkg.length()) == 0) {
+            if (n >= pkg.length() && strncmp(buf, pkg.c_str(), pkg.length()) == 0) {
+                char boundary = buf[pkg.length()];
+                if (boundary == '\0' || boundary == ':') {
                     pids.push_back(static_cast<int>(pid));
                 }
             }
@@ -288,7 +334,10 @@ static int handle_remove(const ParsedArgs &args) {
 
             OverlayConfig disabled_overlay;
             disabled_overlay.enabled = false;
-            sync_overlay_cache_file(pkg, disabled_overlay);
+            ResolutionConfig disabled_res;
+            disabled_res.enabled = false;
+            disabled_res.scale = 1.0f;
+            sync_overlay_cache_file(pkg, disabled_overlay, &disabled_res);
 
             std::vector<int> pids = find_running_pids(pkg);
 
@@ -324,7 +373,7 @@ static void print_full_config(const std::string &target_label, const AppConfig &
               << "\n"
               << "  Affinity:    "
               << (app.affinity.enabled
-                      ? "enabled (cores: " + std::string(app.affinity.cores_str) + ", mask: 0x" + std::to_string(app.affinity.mask) + ")"
+                      ? "enabled (cores: " + std::string(app.affinity.cores_str) + ", mask: " + format_hex_mask(app.affinity.mask) + ")"
                       : "disabled")
               << "\n"
               << "  CPU Quota:   "
@@ -345,6 +394,7 @@ static void print_full_config(const std::string &target_label, const AppConfig &
               << ", border: " << static_cast<int>(app.overlay.border_opacity) << "%"
               << ", shadow: " << static_cast<int>(app.overlay.shadow_opacity) << "%\n"
               << "    Interval:  " << app.overlay.update_interval_ms << " ms\n"
+              << "    Offset:    x: " << app.overlay.offset_x << " px, y: " << app.overlay.offset_y << " px\n"
               << "    Template:  \"" << app.overlay.custom_template << "\"\n";
     std::cout << "  GPU Spoof:   "
               << (app.gpu_spoof.enabled ? "enabled" : "disabled") << "\n";
@@ -358,7 +408,8 @@ static void print_full_config(const std::string &target_label, const AppConfig &
     std::cout << "  Resolution:  "
               << (app.resolution.enabled ? "enabled" : "disabled") << "\n";
     if (app.resolution.enabled) {
-        std::cout << "    Scale:        " << app.resolution.scale << "\n";
+        std::cout << "    Mode:         " << resolution_mode_to_str(app.resolution.mode) << "\n"
+                  << "    Scale:        " << app.resolution.scale << "\n";
         if (app.resolution.fixed_width > 0 && app.resolution.fixed_height > 0) {
             std::cout << "    Fixed Size:   " << app.resolution.fixed_width << "x" << app.resolution.fixed_height << "\n";
         }
@@ -538,7 +589,7 @@ static int handle_get_cpu(const ParsedArgs &args) {
     std::cout << "Target: " << target << "\n"
               << "  Affinity:  "
               << (app.affinity.enabled
-                      ? "enabled (cores: " + std::string(app.affinity.cores_str) + ", mask: 0x" + std::to_string(app.affinity.mask) + ")"
+                      ? "enabled (cores: " + std::string(app.affinity.cores_str) + ", mask: " + format_hex_mask(app.affinity.mask) + ")"
                       : "disabled")
               << "\n"
               << "  CPU Quota: "
@@ -595,27 +646,51 @@ static int handle_set_overlay(const ParsedArgs &args) {
         cfg.overlay.shadow_color = str_to_overlay_color(args.get_or("--shadow-color", "black").c_str());
     }
     if (args.has("--bg-opacity")) {
-        long op = strtol(args.get_or("--bg-opacity", "60").c_str(), nullptr, 10);
+        long op = 0;
+        if (!parse_long_arg(args.get_or("--bg-opacity", ""), op)) {
+            std::cerr << "error: invalid --bg-opacity value\n";
+            return 1;
+        }
         cfg.overlay.bg_opacity = static_cast<uint8_t>(std::clamp<long>(op, 0, 100));
     }
     if (args.has("--border-opacity")) {
-        long op = strtol(args.get_or("--border-opacity", "100").c_str(), nullptr, 10);
+        long op = 0;
+        if (!parse_long_arg(args.get_or("--border-opacity", ""), op)) {
+            std::cerr << "error: invalid --border-opacity value\n";
+            return 1;
+        }
         cfg.overlay.border_opacity = static_cast<uint8_t>(std::clamp<long>(op, 0, 100));
     }
     if (args.has("--shadow-opacity")) {
-        long op = strtol(args.get_or("--shadow-opacity", "50").c_str(), nullptr, 10);
+        long op = 0;
+        if (!parse_long_arg(args.get_or("--shadow-opacity", ""), op)) {
+            std::cerr << "error: invalid --shadow-opacity value\n";
+            return 1;
+        }
         cfg.overlay.shadow_opacity = static_cast<uint8_t>(std::clamp<long>(op, 0, 100));
     }
     if (args.has("--interval")) {
-        unsigned long ms = strtoul(args.get_or("--interval", "500").c_str(), nullptr, 10);
+        unsigned long ms = 0;
+        if (!parse_ulong_arg(args.get_or("--interval", ""), ms)) {
+            std::cerr << "error: invalid --interval value\n";
+            return 1;
+        }
         cfg.overlay.update_interval_ms = static_cast<uint32_t>(std::max<unsigned long>(ms, 100));
     }
     if (args.has("--offset-x")) {
-        long x = strtol(args.get_or("--offset-x", "0").c_str(), nullptr, 10);
+        long x = 0;
+        if (!parse_long_arg(args.get_or("--offset-x", ""), x)) {
+            std::cerr << "error: invalid --offset-x value\n";
+            return 1;
+        }
         cfg.overlay.offset_x = static_cast<int32_t>(x);
     }
     if (args.has("--offset-y")) {
-        long y = strtol(args.get_or("--offset-y", "0").c_str(), nullptr, 10);
+        long y = 0;
+        if (!parse_long_arg(args.get_or("--offset-y", ""), y)) {
+            std::cerr << "error: invalid --offset-y value\n";
+            return 1;
+        }
         cfg.overlay.offset_y = static_cast<int32_t>(y);
     }
     if (args.has("--template")) {
@@ -670,11 +745,22 @@ static int handle_set_fps(const ParsedArgs &args) {
         cfg.fps_limit.enabled = true;
         std::string val = args.get_or("--enable", "");
         if (!val.empty() && val != "true") {
-            cfg.fps_limit.target_fps = static_cast<uint32_t>(strtoul(val.c_str(), nullptr, 10));
+            unsigned long fps_val = 0;
+            if (!parse_ulong_arg(val, fps_val) || fps_val == 0) {
+                std::cerr << "error: invalid FPS value '" << val << "'\n";
+                return 1;
+            }
+            cfg.fps_limit.target_fps = static_cast<uint32_t>(fps_val);
         }
     }
     if (args.has("--fps")) {
-        cfg.fps_limit.target_fps = static_cast<uint32_t>(strtoul(args.get_or("--fps", "60").c_str(), nullptr, 10));
+        unsigned long fps_val = 0;
+        std::string val = args.get_or("--fps", "");
+        if (!parse_ulong_arg(val, fps_val) || fps_val == 0) {
+            std::cerr << "error: invalid --fps value '" << val << "' (must be >= 1)\n";
+            return 1;
+        }
+        cfg.fps_limit.target_fps = static_cast<uint32_t>(fps_val);
         cfg.fps_limit.enabled = true;
     }
 
@@ -743,14 +829,24 @@ static int handle_set_cpu(const ParsedArgs &args) {
         cfg.affinity.enabled = true;
     }
     if (args.has("--quota")) {
-        cfg.cpu_quota.utilization_percent = static_cast<uint32_t>(strtoul(args.get_or("--quota", "100").c_str(), nullptr, 10));
+        unsigned long q = 0;
+        if (!parse_ulong_arg(args.get_or("--quota", ""), q) || q == 0 || q > 100) {
+            std::cerr << "error: invalid --quota value (must be 1-100)\n";
+            return 1;
+        }
+        cfg.cpu_quota.utilization_percent = static_cast<uint32_t>(q);
         cfg.cpu_quota.enabled = true;
     }
     if (args.has("--period")) {
-        cfg.cpu_quota.period_us = static_cast<uint32_t>(strtoul(args.get_or("--period", "100000").c_str(), nullptr, 10));
+        unsigned long period = 0;
+        if (!parse_ulong_arg(args.get_or("--period", ""), period) || period < 1000) {
+            std::cerr << "error: invalid --period value (must be >= 1000 us)\n";
+            return 1;
+        }
+        cfg.cpu_quota.period_us = static_cast<uint32_t>(period);
     }
 
-    int cores = count_mask_cores(cfg.affinity.mask);
+    int cores = get_effective_core_count(cfg.affinity);
     cfg.cpu_quota.quota_us = calculate_quota_us(
         cfg.cpu_quota.period_us, cfg.cpu_quota.utilization_percent, cores);
 
@@ -957,18 +1053,38 @@ static int handle_set_resolution(const ParsedArgs &args) {
         cfg.resolution.enabled = false;
     }
     if (args.has("--mode")) {
-        cfg.resolution.mode = str_to_resolution_mode(args.get_or("--mode", "auto").c_str());
+        std::string mode_str = args.get_or("--mode", "auto");
+        if (mode_str != "auto" && mode_str != "buffer" && mode_str != "viewport") {
+            std::cerr << "error: invalid --mode '" << mode_str << "' (expected auto, buffer, or viewport)\n";
+            return 1;
+        }
+        cfg.resolution.mode = str_to_resolution_mode(mode_str.c_str());
     }
     if (args.has("--scale")) {
-        cfg.resolution.scale = std::stof(args.get_or("--scale", "1.0"));
+        float sc = 1.0f;
+        if (!parse_float_arg(args.get_or("--scale", ""), sc) || sc <= 0.05f || sc > 1.0f) {
+            std::cerr << "error: invalid --scale value (expected number in (0.05, 1.0])\n";
+            return 1;
+        }
+        cfg.resolution.scale = sc;
         cfg.resolution.enabled = true;
     }
     if (args.has("--width")) {
-        cfg.resolution.fixed_width = std::stoi(args.get_or("--width", "0"));
+        long w = 0;
+        if (!parse_long_arg(args.get_or("--width", ""), w) || w < 0) {
+            std::cerr << "error: invalid --width value (expected integer >= 0)\n";
+            return 1;
+        }
+        cfg.resolution.fixed_width = static_cast<int32_t>(w);
         cfg.resolution.enabled = true;
     }
     if (args.has("--height")) {
-        cfg.resolution.fixed_height = std::stoi(args.get_or("--height", "0"));
+        long h = 0;
+        if (!parse_long_arg(args.get_or("--height", ""), h) || h < 0) {
+            std::cerr << "error: invalid --height value (expected integer >= 0)\n";
+            return 1;
+        }
+        cfg.resolution.fixed_height = static_cast<int32_t>(h);
         cfg.resolution.enabled = true;
     }
 
@@ -1048,14 +1164,24 @@ static int handle_set_texture(const ParsedArgs &args) {
         cfg.texture.enabled = false;
     }
     if (args.has("--downscale")) {
-        cfg.texture.downscale_factor = static_cast<uint8_t>(std::stoi(args.get_or("--downscale", "1")));
+        unsigned long ds = 0;
+        if (!parse_ulong_arg(args.get_or("--downscale", ""), ds) || ds < 1 || ds > 16) {
+            std::cerr << "error: invalid --downscale factor (expected 1-16)\n";
+            return 1;
+        }
+        cfg.texture.downscale_factor = static_cast<uint8_t>(ds);
         cfg.texture.enabled = true;
     }
     if (args.has("--max-size")) {
-        cfg.texture.max_dimension = static_cast<uint32_t>(std::stoi(args.get_or("--max-size", "0")));
+        unsigned long max_dim = 0;
+        if (!parse_ulong_arg(args.get_or("--max-size", ""), max_dim)) {
+            std::cerr << "error: invalid --max-size value (expected integer >= 0)\n";
+            return 1;
+        }
+        cfg.texture.max_dimension = static_cast<uint32_t>(max_dim);
         cfg.texture.enabled = true;
     }
-    if (args.has("--16bit") || args.has("--force-16bit")) {
+    if (args.has("--16bit")) {
         std::string val = args.get_or("--16bit", "true");
         cfg.texture.force_16bit = (val != "0" && val != "false");
         cfg.texture.enabled = true;
@@ -1092,6 +1218,8 @@ static Command create_get_overlay_command() {
     cmd.add_option({ "--border-opacity", "", "Print border opacity only", OptionType::NONE });
     cmd.add_option({ "--shadow-opacity", "", "Print shadow opacity only", OptionType::NONE });
     cmd.add_option({ "--interval", "", "Print update interval only", OptionType::NONE });
+    cmd.add_option({ "--offset-x", "", "Print horizontal offset only", OptionType::NONE });
+    cmd.add_option({ "--offset-y", "", "Print vertical offset only", OptionType::NONE });
     cmd.add_option({ "--template", "", "Print display template only", OptionType::NONE });
     return cmd;
 }
@@ -1200,6 +1328,7 @@ static Command create_set_resolution_command() {
     cmd.add_option({ "--package", "-p", "Target package (modifies global defaults if omitted)", OptionType::REQUIRED, "<pkg>" });
     cmd.add_option({ "--enable", "", "Enable resolution scaling", OptionType::NONE });
     cmd.add_option({ "--disable", "", "Disable resolution scaling", OptionType::NONE });
+    cmd.add_option({ "--mode", "", "Set resolution mode (auto, buffer, viewport)", OptionType::REQUIRED, "<mode>" });
     cmd.add_option({ "--scale", "", "Set resolution scale factor (e.g. 0.5, 0.75)", OptionType::REQUIRED, "<scale>" });
     cmd.add_option({ "--width", "", "Set fixed width", OptionType::REQUIRED, "<px>" });
     cmd.add_option({ "--height", "", "Set fixed height", OptionType::REQUIRED, "<px>" });

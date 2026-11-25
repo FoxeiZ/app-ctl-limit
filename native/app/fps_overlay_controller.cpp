@@ -11,6 +11,7 @@
 #include <fstream>
 #include <sstream>
 #include <time.h>
+#include <unistd.h>
 
 #define TAG "ZygiskThrottlerOverlay"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
@@ -141,8 +142,13 @@ void FpsOverlayController::reload_config_if_needed_locked(JNIEnv *env) {
     if (!should_reload)
         return;
 
-    std::string cache_path = "/data/data/" + package_name_ + "/cache/throttler_overlay.json";
+    uint32_t user_id = static_cast<uint32_t>(getuid()) / 100000U;
+    std::string cache_path = "/data/user/" + std::to_string(user_id) + "/" + package_name_ + "/cache/throttler_overlay.json";
     std::ifstream ifs(cache_path);
+    if (!ifs.is_open()) {
+        cache_path = "/data/data/" + package_name_ + "/cache/throttler_overlay.json";
+        ifs.open(cache_path);
+    }
     if (!ifs.is_open())
         return;
 
