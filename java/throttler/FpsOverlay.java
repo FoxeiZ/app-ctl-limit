@@ -122,33 +122,42 @@ public class FpsOverlay {
                                  final int borderColorIdx, final int shadowColorIdx,
                                  final int bgOpacity, final int borderOpacity, final int shadowOpacity,
                                  final int offsetX, final int offsetY) {
-        sAlignment = alignment;
-        sOffsetX = offsetX;
-        sOffsetY = offsetY;
-        switch (fontSizeIndex) {
-            case 0:
-                sFontSizeSp = 10;
-                break;
-            case 2:
-                sFontSizeSp = 16;
-                break;
-            case 1:
-            default:
-                sFontSizeSp = 13;
-                break;
-        }
-
-        sTextColor = resolveColor(textColorIdx, 100);
-        sBgColor = resolveColor(bgColorIdx, bgOpacity);
-        sBorderColor = resolveColor(borderColorIdx, borderOpacity);
-        sBorderWidthPx = (borderOpacity > 0) ? 3 : 0;
-        sShadowColor = resolveColor(shadowColorIdx, shadowOpacity);
-
-        if (activity == null) return;
-
         sHandler.post(() -> {
             try {
+                sAlignment = alignment;
+                sOffsetX = offsetX;
+                sOffsetY = offsetY;
+                switch (fontSizeIndex) {
+                    case 0:
+                        sFontSizeSp = 10;
+                        break;
+                    case 2:
+                        sFontSizeSp = 16;
+                        break;
+                    case 1:
+                    default:
+                        sFontSizeSp = 13;
+                        break;
+                }
+
+                sTextColor = resolveColor(textColorIdx, 100);
+                sBgColor = resolveColor(bgColorIdx, bgOpacity);
+                sBorderColor = resolveColor(borderColorIdx, borderOpacity);
+                sBorderWidthPx = (borderOpacity > 0) ? 3 : 0;
+                sShadowColor = resolveColor(shadowColorIdx, shadowOpacity);
+
+                if (activity == null) return;
+
                 TextView tv = getCurrentTextView();
+                if (tv == null && activity.getWindow() != null) {
+                    ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
+                    if (decor != null) {
+                        tv = decor.findViewWithTag(VIEW_TAG);
+                        if (tv != null) {
+                            sTextViewRef = new WeakReference<>(tv);
+                        }
+                    }
+                }
                 if (tv != null) {
                     applyStyle(tv, activity);
                     tv.setLayoutParams(createLayoutParams(activity));
@@ -189,6 +198,12 @@ public class FpsOverlay {
         sHandler.post(() -> {
             try {
                 TextView tv = getCurrentTextView();
+                if (tv == null && activity.getWindow() != null) {
+                    ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
+                    if (decor != null) {
+                        tv = decor.findViewWithTag(VIEW_TAG);
+                    }
+                }
                 if (tv != null) {
                     tv.setVisibility(View.GONE);
                 }

@@ -6,6 +6,7 @@
 #include "template_formatter.hpp"
 #include "thirdparty/cJSON/cJSON.h"
 
+#include <algorithm>
 #include <android/log.h>
 #include <cstring>
 #include <fstream>
@@ -32,6 +33,7 @@ bool FpsOverlayController::init(const AppConfig &config) {
     config_ = config.overlay;
     enabled_.store(config_.enabled, std::memory_order_release);
     last_update_ns_ = 0;
+    next_update_ns_.store(0, std::memory_order_release);
     style_dirty_ = true;
     LOGI("fps overlay controller initialized: enabled=%d, interval=%u ms, template=%s",
          config_.enabled ? 1 : 0, config_.update_interval_ms, config_.custom_template);
@@ -39,6 +41,9 @@ bool FpsOverlayController::init(const AppConfig &config) {
 }
 
 void FpsOverlayController::post_specialize() {
+    // defer hidden API exemption until overlay DEX is actually loaded so CPU/FPS-only apps stay untouched
+    if (!enabled_.load(std::memory_order_acquire))
+        return;
     JNIEnv *env = jni_utils::get_jni_env();
     if (!env)
         return;
@@ -96,6 +101,7 @@ bool FpsOverlayController::load_dex_class_locked(JNIEnv *env) {
     if (dex_loaded_ && overlay_class_)
         return true;
 
+    exempt_hidden_apis(env);
     jclass cls = jni_utils::load_in_memory_dex_class(
         env, g_fps_overlay_dex, sizeof(g_fps_overlay_dex), "throttler.FpsOverlay");
     if (!cls)
@@ -185,36 +191,36 @@ void FpsOverlayController::reload_config_if_needed_locked(JNIEnv *env) {
     }
 
     cJSON *tc = cJSON_GetObjectItem(root, "text_color");
-    if (tc)
+    if (tc && cJSON_IsNumber(tc) && tc->valueint >= 0 && tc->valueint <= 3)
         config_.text_color = static_cast<OverlayColor>(tc->valueint);
 
     cJSON *bg = cJSON_GetObjectItem(root, "bg_color");
-    if (bg)
+    if (bg && cJSON_IsNumber(bg) && bg->valueint >= 0 && bg->valueint <= 3)
         config_.bg_color = static_cast<OverlayColor>(bg->valueint);
 
     cJSON *bd = cJSON_GetObjectItem(root, "border_color");
-    if (bd)
+    if (bd && cJSON_IsNumber(bd) && bd->valueint >= 0 && bd->valueint <= 3)
         config_.border_color = static_cast<OverlayColor>(bd->valueint);
 
     cJSON *sh = cJSON_GetObjectItem(root, "shadow_color");
-    if (sh)
+    if (sh && cJSON_IsNumber(sh) && sh->valueint >= 0 && sh->valueint <= 3)
         config_.shadow_color = static_cast<OverlayColor>(sh->valueint);
 
     cJSON *bg_op = cJSON_GetObjectItem(root, "bg_opacity");
-    if (bg_op)
-        config_.bg_opacity = static_cast<uint8_t>(bg_op->valueint);
+    if (bg_op && cJSON_IsNumber(bg_op))
+        config_.bg_opacity = static_cast<uint8_t>(std::clamp(bg_op->valueint, 0, 100));
 
     cJSON *bd_op = cJSON_GetObjectItem(root, "border_opacity");
-    if (bd_op)
-        config_.border_opacity = static_cast<uint8_t>(bd_op->valueint);
+    if (bd_op && cJSON_IsNumber(bd_op))
+        config_.border_opacity = static_cast<uint8_t>(std::clamp(bd_op->valueint, 0, 100));
 
     cJSON *sh_op = cJSON_GetObjectItem(root, "shadow_opacity");
-    if (sh_op)
-        config_.shadow_opacity = static_cast<uint8_t>(sh_op->valueint);
+    if (sh_op && cJSON_IsNumber(sh_op))
+        config_.shadow_opacity = static_cast<uint8_t>(std::clamp(sh_op->valueint, 0, 100));
 
     cJSON *up = cJSON_GetObjectItem(root, "update_interval_ms");
-    if (up && up->valueint >= 100)
-        config_.update_interval_ms = up->valueint;
+    if (up && cJSON_IsNumber(up) && up->valueint >= 100)
+        config_.update_interval_ms = static_cast<uint32_t>(up->valueint);
 
     cJSON *tmpl = cJSON_GetObjectItem(root, "template");
     if (tmpl && tmpl->valuestring) {
@@ -222,15 +228,16 @@ void FpsOverlayController::reload_config_if_needed_locked(JNIEnv *env) {
     }
 
     cJSON *offset_x = cJSON_GetObjectItem(root, "offset_x");
-    if (offset_x)
+    if (offset_x && cJSON_IsNumber(offset_x))
         config_.offset_x = offset_x->valueint;
 
     cJSON *offset_y = cJSON_GetObjectItem(root, "offset_y");
-    if (offset_y)
+    if (offset_y && cJSON_IsNumber(offset_y))
         config_.offset_y = offset_y->valueint;
 
     cJSON_Delete(root);
     style_dirty_ = true;
+    next_update_ns_.store(0, std::memory_order_release);
 
     bool is_enabled = enabled_.load(std::memory_order_acquire);
     jobject act = jni_utils::get_foreground_activity(env);
@@ -255,6 +262,16 @@ static inline uint64_t get_time_ns() {
 }
 
 void FpsOverlayController::on_frame(double actual_fps, double frame_time_ms, uint32_t target_fps) {
+    bool needs_reload = has_overlay_reload_flag() || pending_reload_.load(std::memory_order_acquire);
+    if (!needs_reload) {
+        if (!enabled_.load(std::memory_order_acquire))
+            return;
+        uint64_t next_ns = next_update_ns_.load(std::memory_order_acquire);
+        if (next_ns != 0 && get_time_ns() < next_ns) {
+            return;
+        }
+    }
+
     JNIEnv *env = jni_utils::get_jni_env();
     if (!env)
         return;
@@ -271,6 +288,7 @@ void FpsOverlayController::on_frame(double actual_fps, double frame_time_ms, uin
         return;
     }
     last_update_ns_ = now_ns;
+    next_update_ns_.store(now_ns + min_interval_ns, std::memory_order_release);
 
     if (!load_dex_class_locked(env))
         return;

@@ -11,9 +11,11 @@
 #include <dirent.h>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <signal.h>
 #include <sstream>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 namespace throttler::cli {
@@ -105,14 +107,62 @@ void reset_threads_affinity(int pid) {
     apply_threads_affinity(pid, &all_cpus);
 }
 
-void sync_overlay_cache_file(const std::string &pkg, const OverlayConfig &overlay,
-                             const ResolutionConfig *resolution) {
-    std::string cache_dir = "/data/data/" + pkg + "/cache";
+static int read_process_uid(int pid) {
+    std::string status_path = "/proc/" + std::to_string(pid) + "/status";
+    std::ifstream ifs(status_path);
+    if (!ifs.is_open())
+        return -1;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.rfind("Uid:", 0) == 0) {
+            std::istringstream iss(line.substr(4));
+            int uid = -1;
+            if (iss >> uid)
+                return uid;
+        }
+    }
+    return -1;
+}
+
+static void write_cache_file_to_dir(const std::string &cache_dir, const char *json_txt) {
     struct stat st;
     if (stat(cache_dir.c_str(), &st) != 0) {
         return;
     }
 
+    std::string file_path = cache_dir + "/throttler_overlay.json";
+    std::string tmp_path = file_path + ".tmp." + std::to_string(getpid());
+
+    FILE *fp = fopen(tmp_path.c_str(), "w");
+    if (!fp) {
+        return;
+    }
+    bool write_ok = (fputs(json_txt, fp) != EOF) && (fflush(fp) == 0) && (fsync(fileno(fp)) == 0);
+    if (fclose(fp) != 0) {
+        write_ok = false;
+    }
+    if (!write_ok) {
+        remove(tmp_path.c_str());
+        return;
+    }
+
+    chown(tmp_path.c_str(), st.st_uid, st.st_gid);
+    chmod(tmp_path.c_str(), 0644);
+
+    // copy SELinux context from cache_dir so MCS categories match the target app domain
+    char selinux_ctx[256] = { 0 };
+    ssize_t ctx_len = getxattr(cache_dir.c_str(), "security.selinux", selinux_ctx, sizeof(selinux_ctx) - 1);
+    if (ctx_len > 0) {
+        setxattr(tmp_path.c_str(), "security.selinux", selinux_ctx, static_cast<size_t>(ctx_len), 0);
+    }
+
+    if (rename(tmp_path.c_str(), file_path.c_str()) != 0) {
+        remove(tmp_path.c_str());
+    }
+}
+
+void sync_overlay_cache_file(const std::string &pkg, const OverlayConfig &overlay,
+                             const ResolutionConfig *resolution) {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "enabled", overlay.enabled);
     cJSON_AddNumberToObject(root, "alignment", static_cast<int>(overlay.alignment));
@@ -140,26 +190,34 @@ void sync_overlay_cache_file(const std::string &pkg, const OverlayConfig &overla
     }
 
     char *json_txt = cJSON_Print(root);
+    cJSON_Delete(root);
     if (!json_txt) {
-        cJSON_Delete(root);
         return;
     }
 
-    std::string file_path = cache_dir + "/throttler_overlay.json";
-    std::string tmp_path = file_path + ".tmp";
-
-    FILE *fp = fopen(tmp_path.c_str(), "w");
-    if (fp) {
-        fputs(json_txt, fp);
-        fflush(fp);
-        fsync(fileno(fp));
-        fclose(fp);
-        chown(tmp_path.c_str(), st.st_uid, st.st_gid);
-        chmod(tmp_path.c_str(), 0644);
-        rename(tmp_path.c_str(), file_path.c_str());
+    // write to every active Android user profile running this package (plus user 0 fallback)
+    std::set<uint32_t> user_ids;
+    for (int pid : find_running_pids(pkg)) {
+        int uid = read_process_uid(pid);
+        if (uid >= 0) {
+            user_ids.insert(static_cast<uint32_t>(uid) / 100000U);
+        }
     }
+    if (user_ids.empty()) {
+        user_ids.insert(0);
+    }
+
+    for (uint32_t user_id : user_ids) {
+        std::string user_cache = "/data/user/" + std::to_string(user_id) + "/" + pkg + "/cache";
+        struct stat st;
+        if (stat(user_cache.c_str(), &st) == 0) {
+            write_cache_file_to_dir(user_cache, json_txt);
+        } else if (user_id == 0) {
+            write_cache_file_to_dir("/data/data/" + pkg + "/cache", json_txt);
+        }
+    }
+
     free(json_txt);
-    cJSON_Delete(root);
 }
 
 void apply_live_updates(const std::string &pkg, const AppConfig &cfg) {

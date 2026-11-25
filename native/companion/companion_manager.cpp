@@ -14,6 +14,19 @@
 
 namespace throttler {
 
+static bool is_safe_package_name(const char *pkg) {
+    if (!pkg || pkg[0] == '\0')
+        return false;
+    if (strstr(pkg, "..") != nullptr)
+        return false;
+    for (const char *p = pkg; *p != '\0'; ++p) {
+        unsigned char c = static_cast<unsigned char>(*p);
+        if (c == '/' || c == '\\' || c < 0x20 || c == 0x7F)
+            return false;
+    }
+    return true;
+}
+
 CompanionManager &CompanionManager::instance() {
     static CompanionManager mgr;
     return mgr;
@@ -49,7 +62,11 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
     }
 
     req.package_name[sizeof(req.package_name) - 1] = '\0';
-    LOGD("check app request for package: %s", req.package_name);
+    if (!is_safe_package_name(req.package_name)) {
+        LOGW("rejected invalid package name in CMD_CHECK_APP");
+        return;
+    }
+    LOGD("check app request for package: %s (pid=%d)", req.package_name, req.pid);
 
     // check config on disk
     ConfigManager::instance().load_from_file();
@@ -107,6 +124,15 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
         resp.texture_max_dimension = cfg.texture.max_dimension;
         resp.texture_force_16bit = cfg.texture.force_16bit ? 1 : 0;
 
+        // apply authoritative root cgroup/cpuset rules in the same round-trip
+        if (resp.should_throttle != 0 && req.pid > 0) {
+            for (auto &sub : subsystems_) {
+                if (!sub->apply_to_process(req.pid, cfg)) {
+                    LOGW("subsystem %s failed for pid %d (%s)", sub->name(), req.pid, req.package_name);
+                }
+            }
+        }
+
         LOGI("matched target app %s: fps=%u, cores=%s, quota=%u, overlay=%d, gpu_spoof=%d, res_scale=%.2f, tex_ds=%u",
              req.package_name, resp.target_fps, resp.affinity_cores, resp.quota_us, resp.overlay_enabled,
              resp.gpu_spoof_enabled, resp.resolution_scale, resp.texture_downscale_factor);
@@ -133,15 +159,32 @@ void CompanionManager::handle_apply_root(int fd, const IpcHeader &hdr) {
     }
 
     req.package_name[sizeof(req.package_name) - 1] = '\0';
-    LOGI("applying root constraints to pid %d (%s)", req.pid, req.package_name);
+    IpcApplyRootResp resp { };
+    if (!is_safe_package_name(req.package_name) || req.pid <= 0) {
+        LOGW("rejected invalid CMD_APPLY_ROOT request (pid=%d)", req.pid);
+        resp.success = 0;
+        strlcpy(resp.error_msg, "invalid package name or pid", sizeof(resp.error_msg));
+        IpcHeader resp_hdr { IPC_MAGIC, IPC_VERSION, CMD_APPLY_ROOT, sizeof(resp) };
+        write_exact(fd, &resp_hdr, sizeof(resp_hdr));
+        write_exact(fd, &resp, sizeof(resp));
+        return;
+    }
 
-    AppConfig cfg { };
-    cfg.package_name = req.package_name;
-    cfg.cpu_quota.enabled = (req.cgroup_enabled != 0);
-    cfg.cpu_quota.period_us = req.period_us;
-    cfg.cpu_quota.quota_us = req.quota_us;
-    cfg.affinity.enabled = (req.cpuset_enabled != 0);
-    strlcpy(cfg.affinity.cores_str, req.cpuset_cores, sizeof(cfg.affinity.cores_str));
+    // use authoritative config from disk instead of trusting client-supplied quota/cpuset values
+    ConfigManager::instance().load_from_file();
+    auto app_cfg_opt = ConfigManager::instance().find_app_config(req.package_name);
+    if (!app_cfg_opt.has_value()) {
+        LOGW("CMD_APPLY_ROOT for unconfigured package: %s", req.package_name);
+        resp.success = 0;
+        strlcpy(resp.error_msg, "package not configured", sizeof(resp.error_msg));
+        IpcHeader resp_hdr { IPC_MAGIC, IPC_VERSION, CMD_APPLY_ROOT, sizeof(resp) };
+        write_exact(fd, &resp_hdr, sizeof(resp_hdr));
+        write_exact(fd, &resp, sizeof(resp));
+        return;
+    }
+
+    const AppConfig &cfg = app_cfg_opt.value();
+    LOGI("applying root constraints to pid %d (%s)", req.pid, req.package_name);
 
     bool all_ok = true;
     for (auto &sub : subsystems_) {
@@ -151,7 +194,6 @@ void CompanionManager::handle_apply_root(int fd, const IpcHeader &hdr) {
         }
     }
 
-    IpcApplyRootResp resp { };
     resp.success = all_ok ? 1 : 0;
     if (!all_ok) {
         strlcpy(resp.error_msg, "partial or total root subsystem failure", sizeof(resp.error_msg));

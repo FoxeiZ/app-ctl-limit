@@ -43,7 +43,7 @@ void AppManager::set_context(zygisk::Api *api, JNIEnv *env) {
     }
 }
 
-bool AppManager::query_companion_config(const char *process_name) {
+bool AppManager::query_companion_config(const char *process_name, int pid) {
     int fd = api_->connectCompanion();
     if (fd < 0) {
         LOGE("failed to connect to zygisk companion");
@@ -52,6 +52,7 @@ bool AppManager::query_companion_config(const char *process_name) {
 
     IpcHeader hdr { IPC_MAGIC, IPC_VERSION, CMD_CHECK_APP, sizeof(IpcCheckAppReq) };
     IpcCheckAppReq req { };
+    req.pid = pid;
     strlcpy(req.package_name, process_name, sizeof(req.package_name));
 
     if (!write_exact(fd, &hdr, sizeof(hdr)) || !write_exact(fd, &req, sizeof(req))) {
@@ -120,44 +121,14 @@ bool AppManager::query_companion_config(const char *process_name) {
     return true;
 }
 
-bool AppManager::notify_companion_pid(int pid) {
-    int fd = api_->connectCompanion();
-    if (fd < 0) {
-        LOGE("failed to connect to zygisk companion in post_specialize");
-        return false;
-    }
-
-    IpcHeader hdr { IPC_MAGIC, IPC_VERSION, CMD_APPLY_ROOT, sizeof(IpcApplyRootReq) };
-    IpcApplyRootReq req { };
-    req.pid = pid;
-    strlcpy(req.package_name, active_config_.package_name.c_str(), sizeof(req.package_name));
-    req.cgroup_enabled = active_config_.cpu_quota.enabled ? 1 : 0;
-    req.period_us = active_config_.cpu_quota.period_us;
-    req.quota_us = active_config_.cpu_quota.quota_us;
-    req.cpuset_enabled = active_config_.affinity.enabled ? 1 : 0;
-    strlcpy(req.cpuset_cores, active_config_.affinity.cores_str, sizeof(req.cpuset_cores));
-
-    if (!write_exact(fd, &hdr, sizeof(hdr)) || !write_exact(fd, &req, sizeof(req))) {
-        close(fd);
-        return false;
-    }
-
-    IpcHeader resp_hdr { };
-    IpcApplyRootResp resp { };
-    if (read_exact(fd, &resp_hdr, sizeof(resp_hdr)) && read_exact(fd, &resp, sizeof(resp))) {
-        LOGI("companion root constraints applied: success=%u", resp.success);
-    }
-    close(fd);
-    return true;
-}
-
 bool AppManager::on_pre_specialize(const char *process_name) {
     if (!process_name || strlen(process_name) == 0) {
         api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
         return false;
     }
 
-    should_throttle_ = query_companion_config(process_name);
+    // query config and apply root cgroup/cpuset rules in a single companion round-trip
+    should_throttle_ = query_companion_config(process_name, getpid());
     if (!should_throttle_) {
         // unload module for unthrottled processes
         LOGD("process %s not configured for throttling, unloading", process_name);
@@ -176,10 +147,6 @@ bool AppManager::on_pre_specialize(const char *process_name) {
     ResolutionController::instance().init(active_config_);
     TextureController::instance().init(active_config_);
 
-    // notify root companion while still in pre_specialize where connectCompanion is allowed
-    int pid = getpid();
-    notify_companion_pid(pid);
-
     return true;
 }
 
@@ -189,8 +156,6 @@ void AppManager::on_post_specialize() {
 
     int pid = getpid();
     LOGI("running post_specialize for pid %d (%s)", pid, active_config_.package_name.c_str());
-
-    HookRegistry::instance().init_shadowhook();
 
     for (auto &sub : subsystems_) {
         sub->post_specialize();

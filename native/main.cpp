@@ -27,9 +27,10 @@ public:
             return;
         }
 
-        // drop system uids (< 10000) to protect system services and avoid bootloops
-        if (args->uid < 10000) {
-            LOGD("skipping system process with uid %d", args->uid);
+        // drop system and isolated uids across all Android user profiles (app_id outside 10000..19999)
+        int app_id = args->uid % 100000;
+        if (app_id < 10000 || app_id > 19999) {
+            LOGD("skipping non-app process with uid %d (app_id %d)", args->uid, app_id);
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
         }

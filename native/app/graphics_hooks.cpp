@@ -22,8 +22,6 @@ namespace {
 
 using EGLSwapBuffersFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
 using EGLSwapBuffersWithDamageFn = EGLBoolean (*)(EGLDisplay, EGLSurface, const EGLint *, EGLint);
-using EGLGetProcAddressFn = __eglMustCastToProperFunctionPointerType (*)(const char *);
-using EGLPresentationTimeANDROIDFn = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLnsecsANDROID);
 using VkQueuePresentKHRFn = VkResult (*)(VkQueue, const VkPresentInfoKHR *);
 
 EGLSwapBuffersFn orig_eglSwapBuffers = nullptr;
@@ -31,8 +29,9 @@ EGLSwapBuffersFn orig_adreno_eglSwapBuffers = nullptr;
 EGLSwapBuffersFn orig_mali_eglSwapBuffers = nullptr;
 EGLSwapBuffersWithDamageFn orig_eglSwapBuffersWithDamageKHR = nullptr;
 EGLSwapBuffersWithDamageFn orig_eglSwapBuffersWithDamageEXT = nullptr;
-EGLPresentationTimeANDROIDFn orig_eglPresentationTimeANDROID = nullptr;
-EGLGetProcAddressFn orig_eglGetProcAddress = nullptr;
+std::atomic<EGLSwapBuffersFn> s_orig_eglSwapBuffers_gpa { nullptr };
+std::atomic<EGLSwapBuffersWithDamageFn> s_orig_eglSwapBuffersWithDamageKHR_gpa { nullptr };
+std::atomic<EGLSwapBuffersWithDamageFn> s_orig_eglSwapBuffersWithDamageEXT_gpa { nullptr };
 
 std::atomic<VkQueuePresentKHRFn> s_orig_vkQueuePresentKHR { nullptr };
 VkQueuePresentKHRFn orig_vkQueuePresentKHR_sym = nullptr;
@@ -179,7 +178,10 @@ EGLBoolean handle_egl_swap(EGLDisplay dpy, EGLSurface surf, EGLSwapBuffersFn ori
 
 EGLBoolean hooked_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
     static std::atomic<uint64_t> count { 0 };
-    return handle_egl_swap(dpy, surf, orig_eglSwapBuffers, "eglSwapBuffers", count);
+    auto orig_fn = s_orig_eglSwapBuffers_gpa.load(std::memory_order_acquire);
+    if (!orig_fn)
+        orig_fn = __atomic_load_n(&orig_eglSwapBuffers, __ATOMIC_ACQUIRE);
+    return handle_egl_swap(dpy, surf, orig_fn, "eglSwapBuffers", count);
 }
 
 EGLBoolean hooked_adreno_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
@@ -206,11 +208,15 @@ EGLBoolean hooked_eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface surf, c
             FpsLimiterController::instance().pace_frame(false);
         }
     }
-    if (orig_eglSwapBuffersWithDamageKHR) {
-        return orig_eglSwapBuffersWithDamageKHR(dpy, surf, rects, n_rects);
+    auto fn = s_orig_eglSwapBuffersWithDamageKHR_gpa.load(std::memory_order_acquire);
+    if (!fn)
+        fn = __atomic_load_n(&orig_eglSwapBuffersWithDamageKHR, __ATOMIC_ACQUIRE);
+    if (fn) {
+        return fn(dpy, surf, rects, n_rects);
     }
-    if (orig_eglSwapBuffers) {
-        return orig_eglSwapBuffers(dpy, surf);
+    auto fallback = __atomic_load_n(&orig_eglSwapBuffers, __ATOMIC_ACQUIRE);
+    if (fallback) {
+        return fallback(dpy, surf);
     }
     return EGL_TRUE;
 }
@@ -229,57 +235,50 @@ EGLBoolean hooked_eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surf, c
             FpsLimiterController::instance().pace_frame(false);
         }
     }
-    if (orig_eglSwapBuffersWithDamageEXT) {
-        return orig_eglSwapBuffersWithDamageEXT(dpy, surf, rects, n_rects);
+    auto fn = s_orig_eglSwapBuffersWithDamageEXT_gpa.load(std::memory_order_acquire);
+    if (!fn)
+        fn = __atomic_load_n(&orig_eglSwapBuffersWithDamageEXT, __ATOMIC_ACQUIRE);
+    if (fn) {
+        return fn(dpy, surf, rects, n_rects);
     }
-    if (orig_eglSwapBuffers) {
-        return orig_eglSwapBuffers(dpy, surf);
+    auto fallback = __atomic_load_n(&orig_eglSwapBuffers, __ATOMIC_ACQUIRE);
+    if (fallback) {
+        return fallback(dpy, surf);
     }
     return EGL_TRUE;
 }
 
-EGLBoolean hooked_eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface surf, EGLnsecsANDROID time) {
-    static std::atomic<uint64_t> count { 0 };
-    uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (c <= 5 || c % 30 == 0) {
-        LOGD("eglPresentationTimeANDROID: count=%llu, tid=%d, time=%lld",
-             static_cast<unsigned long long>(c), gettid(), static_cast<long long>(time));
+__eglMustCastToProperFunctionPointerType intercept_eglSwapBuffers(__eglMustCastToProperFunctionPointerType real_fn) {
+    auto real_addr = reinterpret_cast<void *>(real_fn);
+    if (real_addr && real_addr != reinterpret_cast<void *>(hooked_eglSwapBuffers) &&
+        !HookRegistry::instance().is_hooked_symbol_address("libEGL.so", "eglSwapBuffers", real_addr)) {
+        EGLSwapBuffersFn expected = nullptr;
+        s_orig_eglSwapBuffers_gpa.compare_exchange_strong(
+            expected, reinterpret_cast<EGLSwapBuffersFn>(real_fn), std::memory_order_acq_rel);
     }
-    return orig_eglPresentationTimeANDROID ? orig_eglPresentationTimeANDROID(dpy, surf, time) : EGL_TRUE;
+    return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(hooked_eglSwapBuffers);
 }
 
-__eglMustCastToProperFunctionPointerType hooked_eglGetProcAddress(const char *procname) {
-    if (procname) {
-        if (strcmp(procname, "eglSwapBuffers") == 0) {
-            if (!orig_eglSwapBuffers && orig_eglGetProcAddress) {
-                auto real_fn = orig_eglGetProcAddress(procname);
-                if (real_fn)
-                    orig_eglSwapBuffers = reinterpret_cast<EGLSwapBuffersFn>(real_fn);
-            }
-            LOGI("eglGetProcAddress intercepted for eglSwapBuffers (tid=%d)", gettid());
-            return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(hooked_eglSwapBuffers);
-        }
-        if (strcmp(procname, "eglSwapBuffersWithDamageKHR") == 0) {
-            if (!orig_eglSwapBuffersWithDamageKHR && orig_eglGetProcAddress) {
-                auto real_fn = orig_eglGetProcAddress(procname);
-                if (real_fn)
-                    orig_eglSwapBuffersWithDamageKHR = reinterpret_cast<EGLSwapBuffersWithDamageFn>(real_fn);
-            }
-            LOGI("eglGetProcAddress intercepted for eglSwapBuffersWithDamageKHR (tid=%d)", gettid());
-            return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(hooked_eglSwapBuffersWithDamageKHR);
-        }
-        if (strcmp(procname, "eglSwapBuffersWithDamageEXT") == 0) {
-            if (!orig_eglSwapBuffersWithDamageEXT && orig_eglGetProcAddress) {
-                auto real_fn = orig_eglGetProcAddress(procname);
-                if (real_fn)
-                    orig_eglSwapBuffersWithDamageEXT = reinterpret_cast<EGLSwapBuffersWithDamageFn>(real_fn);
-            }
-            LOGI("eglGetProcAddress intercepted for eglSwapBuffersWithDamageEXT (tid=%d)", gettid());
-            return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(hooked_eglSwapBuffersWithDamageEXT);
-        }
+__eglMustCastToProperFunctionPointerType intercept_eglSwapBuffersWithDamageKHR(__eglMustCastToProperFunctionPointerType real_fn) {
+    auto real_addr = reinterpret_cast<void *>(real_fn);
+    if (real_addr && real_addr != reinterpret_cast<void *>(hooked_eglSwapBuffersWithDamageKHR) &&
+        !HookRegistry::instance().is_hooked_symbol_address("libEGL.so", "eglSwapBuffersWithDamageKHR", real_addr)) {
+        EGLSwapBuffersWithDamageFn expected = nullptr;
+        s_orig_eglSwapBuffersWithDamageKHR_gpa.compare_exchange_strong(
+            expected, reinterpret_cast<EGLSwapBuffersWithDamageFn>(real_fn), std::memory_order_acq_rel);
     }
+    return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(hooked_eglSwapBuffersWithDamageKHR);
+}
 
-    return orig_eglGetProcAddress ? orig_eglGetProcAddress(procname) : nullptr;
+__eglMustCastToProperFunctionPointerType intercept_eglSwapBuffersWithDamageEXT(__eglMustCastToProperFunctionPointerType real_fn) {
+    auto real_addr = reinterpret_cast<void *>(real_fn);
+    if (real_addr && real_addr != reinterpret_cast<void *>(hooked_eglSwapBuffersWithDamageEXT) &&
+        !HookRegistry::instance().is_hooked_symbol_address("libEGL.so", "eglSwapBuffersWithDamageEXT", real_addr)) {
+        EGLSwapBuffersWithDamageFn expected = nullptr;
+        s_orig_eglSwapBuffersWithDamageEXT_gpa.compare_exchange_strong(
+            expected, reinterpret_cast<EGLSwapBuffersWithDamageFn>(real_fn), std::memory_order_acq_rel);
+    }
+    return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(hooked_eglSwapBuffersWithDamageEXT);
 }
 
 VkResult hooked_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
@@ -345,13 +344,9 @@ void hook_egl_symbols() {
                     reinterpret_cast<void *>(hooked_eglSwapBuffersWithDamageEXT),
                     reinterpret_cast<void **>(&orig_eglSwapBuffersWithDamageEXT));
 
-    reg.hook_symbol("libEGL.so", "eglPresentationTimeANDROID",
-                    reinterpret_cast<void *>(hooked_eglPresentationTimeANDROID),
-                    reinterpret_cast<void **>(&orig_eglPresentationTimeANDROID));
-
-    reg.hook_symbol("libEGL.so", "eglGetProcAddress",
-                    reinterpret_cast<void *>(hooked_eglGetProcAddress),
-                    reinterpret_cast<void **>(&orig_eglGetProcAddress));
+    reg.register_egl_proc_interceptor("eglSwapBuffers", intercept_eglSwapBuffers);
+    reg.register_egl_proc_interceptor("eglSwapBuffersWithDamageKHR", intercept_eglSwapBuffersWithDamageKHR);
+    reg.register_egl_proc_interceptor("eglSwapBuffersWithDamageEXT", intercept_eglSwapBuffersWithDamageEXT);
 
     reg.hook_symbol("libEGL_adreno.so", "eglSwapBuffers",
                     reinterpret_cast<void *>(hooked_adreno_eglSwapBuffers),

@@ -28,6 +28,7 @@ private:
 
     std::mutex mutex_;
     std::atomic<bool> enabled_ { false };
+    std::atomic<uint64_t> next_update_ns_ { 0 };
     OverlayConfig config_;
     std::string package_name_;
     uint64_t last_update_ns_ = 0;

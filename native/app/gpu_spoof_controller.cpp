@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <android/log.h>
 #include <atomic>
+#include <cctype>
 #include <cstring>
 #include <string>
 #include <sys/system_properties.h>
@@ -30,6 +31,7 @@ using VkGetPhysDevProps2KhrFn = void (*)(VkPhysicalDevice, VkPhysicalDevicePrope
 GlGetStringFn orig_gles2_glGetString = nullptr;
 GlGetStringFn orig_gles3_glGetString = nullptr;
 GlGetStringFn orig_gles1_glGetString = nullptr;
+std::atomic<GlGetStringFn> s_orig_glGetString_gpa { nullptr };
 
 std::atomic<VkGetPhysDevPropsFn> s_orig_vkGetPhysicalDeviceProperties { nullptr };
 std::atomic<VkGetPhysDevProps2Fn> s_orig_vkGetPhysicalDeviceProperties2 { nullptr };
@@ -39,13 +41,15 @@ VkGetPhysDevPropsFn orig_vkGetPhysicalDeviceProperties_sym = nullptr;
 VkGetPhysDevProps2Fn orig_vkGetPhysicalDeviceProperties2_sym = nullptr;
 VkGetPhysDevProps2KhrFn orig_vkGetPhysicalDeviceProperties2KHR_sym = nullptr;
 
+using SysPropCallbackFn = void (*)(void *cookie, const char *name, const char *value, uint32_t serial);
 int (*orig___system_property_get)(const char *name, char *value) = nullptr;
+void (*orig___system_property_read_callback)(const prop_info *pi, SysPropCallbackFn callback, void *cookie) = nullptr;
 
 uint32_t resolve_vendor_id(const char *vendor_str) {
     if (!vendor_str || vendor_str[0] == '\0')
         return 0;
     std::string v = vendor_str;
-    std::transform(v.begin(), v.end(), v.begin(), ::tolower);
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (v.find("qualcomm") != std::string::npos)
         return 0x5143;
     if (v.find("arm") != std::string::npos)
@@ -90,6 +94,25 @@ const GLubyte *hooked_gles3_glGetString(GLenum name) {
 
 const GLubyte *hooked_gles1_glGetString(GLenum name) {
     return handle_glGetString(name, orig_gles1_glGetString);
+}
+
+const GLubyte *hooked_gpa_glGetString(GLenum name) {
+    auto fn = s_orig_glGetString_gpa.load(std::memory_order_acquire);
+    if (!fn)
+        fn = __atomic_load_n(&orig_gles2_glGetString, __ATOMIC_ACQUIRE);
+    return handle_glGetString(name, fn);
+}
+
+__eglMustCastToProperFunctionPointerType intercept_glGetString(__eglMustCastToProperFunctionPointerType real_fn) {
+    auto real_addr = reinterpret_cast<void *>(real_fn);
+    if (real_addr && real_addr != reinterpret_cast<void *>(hooked_gpa_glGetString) &&
+        !HookRegistry::instance().is_hooked_symbol_address("libGLESv2.so", "glGetString", real_addr) &&
+        !HookRegistry::instance().is_hooked_symbol_address("libGLESv3.so", "glGetString", real_addr)) {
+        GlGetStringFn expected = nullptr;
+        s_orig_glGetString_gpa.compare_exchange_strong(
+            expected, reinterpret_cast<GlGetStringFn>(real_fn), std::memory_order_acq_rel);
+    }
+    return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(hooked_gpa_glGetString);
 }
 
 void apply_spoof_to_vk_properties(VkPhysicalDeviceProperties *pProperties) {
@@ -181,6 +204,39 @@ PFN_vkVoidFunction intercept_vkGetPhysicalDeviceProperties2KHR(PFN_vkVoidFunctio
     return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties2KHR);
 }
 
+struct SysPropCallbackWrap {
+    SysPropCallbackFn user_cb;
+    void *user_cookie;
+};
+
+void spoofed_prop_callback(void *cookie, const char *name, const char *value, uint32_t serial) {
+    auto *wrap = static_cast<SysPropCallbackWrap *>(cookie);
+    if (!wrap || !wrap->user_cb)
+        return;
+
+    const char *out_val = value;
+    const auto &cfg = GpuSpoofController::instance().get_config();
+    if (cfg.enabled && name) {
+        if (strcmp(name, "ro.product.model") == 0 && cfg.device_model[0] != '\0') {
+            out_val = cfg.device_model;
+        } else if (strcmp(name, "ro.product.manufacturer") == 0 && cfg.device_manufacturer[0] != '\0') {
+            out_val = cfg.device_manufacturer;
+        }
+    }
+    wrap->user_cb(wrap->user_cookie, name, out_val, serial);
+}
+
+void hooked___system_property_read_callback(const prop_info *pi, SysPropCallbackFn callback, void *cookie) {
+    if (!orig___system_property_read_callback)
+        return;
+    if (!callback) {
+        orig___system_property_read_callback(pi, callback, cookie);
+        return;
+    }
+    SysPropCallbackWrap wrap { callback, cookie };
+    orig___system_property_read_callback(pi, spoofed_prop_callback, &wrap);
+}
+
 int hooked___system_property_get(const char *name, char *value) {
     const auto &cfg = GpuSpoofController::instance().get_config();
     if (cfg.enabled && name && value) {
@@ -231,6 +287,8 @@ void GpuSpoofController::install_hooks() {
                     reinterpret_cast<void *>(hooked_gles1_glGetString),
                     reinterpret_cast<void **>(&orig_gles1_glGetString));
 
+    reg.register_egl_proc_interceptor("glGetString", intercept_glGetString);
+
     if (reg.hook_symbol("libvulkan.so", "vkGetPhysicalDeviceProperties",
                         reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties),
                         reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties_sym))) {
@@ -263,6 +321,10 @@ void GpuSpoofController::install_hooks() {
     reg.hook_symbol("libc.so", "__system_property_get",
                     reinterpret_cast<void *>(hooked___system_property_get),
                     reinterpret_cast<void **>(&orig___system_property_get));
+
+    reg.hook_symbol("libc.so", "__system_property_read_callback",
+                    reinterpret_cast<void *>(hooked___system_property_read_callback),
+                    reinterpret_cast<void **>(&orig___system_property_read_callback));
 }
 
 void GpuSpoofController::post_specialize() {

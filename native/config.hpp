@@ -60,6 +60,7 @@ private:
 
     ConfigManager() = default;
     mutable std::mutex mutex_;
+    std::string last_path_;
     FileStamp last_stamp_;
     ThrottlerConfig config_;
 };

@@ -1,11 +1,13 @@
 #ifndef ZYGISK_THROTTLER_HOOK_REGISTRY_HPP
 #define ZYGISK_THROTTLER_HOOK_REGISTRY_HPP
 
+#include <EGL/egl.h>
 #include <vulkan/vulkan.h>
 
 namespace throttler {
 
 using VkProcInterceptor = PFN_vkVoidFunction (*)(PFN_vkVoidFunction real_fn);
+using EglProcInterceptor = __eglMustCastToProperFunctionPointerType (*)(__eglMustCastToProperFunctionPointerType real_fn);
 
 class HookRegistry {
 public:
@@ -22,9 +24,13 @@ public:
     // registers an interceptor on the shared vkGetInstanceProcAddr hook
     void register_vk_instance_proc_interceptor(const char *proc_name, VkProcInterceptor interceptor);
 
+    // registers an interceptor on the shared eglGetProcAddress hook
+    void register_egl_proc_interceptor(const char *proc_name, EglProcInterceptor interceptor);
+
 private:
     HookRegistry() = default;
     void ensure_vk_instance_proc_hooked();
+    void ensure_egl_proc_hooked();
 };
 
 } // namespace throttler

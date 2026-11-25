@@ -1,6 +1,7 @@
 #include "hidden_api.hpp"
 #include "jni_utils.hpp"
 #include <android/log.h>
+#include <atomic>
 
 #define TAG "ZygiskThrottlerHiddenApi"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -9,6 +10,9 @@
 namespace throttler {
 
 bool exempt_hidden_apis(JNIEnv *env) {
+    static std::atomic<bool> s_exempted { false };
+    if (s_exempted.load(std::memory_order_acquire))
+        return true;
     if (!env)
         return false;
 
@@ -95,6 +99,7 @@ bool exempt_hidden_apis(JNIEnv *env) {
         return false;
     }
 
+    s_exempted.store(true, std::memory_order_release);
     LOGI("successfully applied ART hidden API exemptions for process");
     return true;
 }
