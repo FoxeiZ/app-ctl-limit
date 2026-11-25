@@ -86,6 +86,7 @@ strip_and_move(${MODULE_NAME})
 add_executable(zctl
     cli/main.cpp
     cli/command.cpp
+    cli/live_sync.cpp
     config.cpp
     companion/cgroup_subsystem.cpp
     companion/cpuset_subsystem.cpp

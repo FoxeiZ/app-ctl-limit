@@ -1,17 +1,39 @@
 #include "config.hpp"
 #include "thirdparty/cJSON/cJSON.h"
 
-#include <fstream>
-#include <sstream>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <sstream>
+#if defined(_WIN32)
+#include <io.h>
+#include <thread>
+#else
 #include <unistd.h>
-#include <algorithm>
-#include <android/log.h>
+#endif
 
+#if defined(__ANDROID__)
+#include <android/log.h>
 #define TAG "ZygiskThrottlerConfig"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+#else
+#define LOGD(...) ((void)0)
+#define LOGE(...) ((void)0)
+#endif
+
+#if !defined(__ANDROID__) && !defined(__APPLE__)
+static size_t strlcpy(char *dst, const char *src, size_t size) {
+    size_t src_len = strlen(src);
+    if (size > 0) {
+        size_t copy_len = (src_len >= size) ? (size - 1) : src_len;
+        memcpy(dst, src, copy_len);
+        dst[copy_len] = '\0';
+    }
+    return src_len;
+}
+#endif
 
 namespace throttler {
 
@@ -68,8 +90,13 @@ int get_effective_core_count(const AffinityConfig &affinity) {
     if (affinity.enabled && affinity.mask != 0) {
         return count_mask_cores(affinity.mask);
     }
+#if defined(_WIN32)
+    unsigned int online = std::thread::hardware_concurrency();
+    return (online > 0) ? static_cast<int>(online) : 4;
+#else
     long online = sysconf(_SC_NPROCESSORS_ONLN);
     return (online > 0) ? static_cast<int>(online) : 4;
+#endif
 }
 
 uint32_t calculate_quota_us(uint32_t period_us, uint32_t utilization_percent, int num_cores) {
@@ -402,7 +429,11 @@ bool ConfigManager::load_from_file(const std::string &path, bool force) {
         return false;
     }
 
+#if defined(__linux__) || defined(__ANDROID__)
     FileStamp stamp { st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_ino, true };
+#else
+    FileStamp stamp { st.st_mtime, 0, st.st_ino, true };
+#endif
     if (!force && stamp == last_stamp_) {
         return true;
     }
@@ -560,18 +591,29 @@ bool ConfigManager::save_to_file(const std::string &path) {
     }
     fputs(json_out, fp);
     fflush(fp);
+#if defined(_WIN32)
+    _commit(_fileno(fp));
+#else
     fsync(fileno(fp));
+#endif
     fclose(fp);
     free(json_out);
 
+#if defined(_WIN32)
+    remove(path.c_str());
+#endif
     if (rename(tmp_path.c_str(), path.c_str()) != 0) {
-        unlink(tmp_path.c_str());
+        remove(tmp_path.c_str());
         return false;
     }
 
     struct stat st;
     if (stat(path.c_str(), &st) == 0) {
+#if defined(__linux__) || defined(__ANDROID__)
         last_stamp_ = { st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_ino, true };
+#else
+        last_stamp_ = { st.st_mtime, 0, st.st_ino, true };
+#endif
     }
     return true;
 }

@@ -32,6 +32,7 @@ bool FpsOverlayController::init(const AppConfig &config) {
     config_ = config.overlay;
     enabled_.store(config_.enabled, std::memory_order_release);
     last_update_ns_ = 0;
+    style_dirty_ = true;
     LOGI("fps overlay controller initialized: enabled=%d, interval=%u ms, template=%s",
          config_.enabled ? 1 : 0, config_.update_interval_ms, config_.custom_template);
     return true;
@@ -61,7 +62,15 @@ void FpsOverlayController::shutdown() {
             overlay_class_ = nullptr;
         }
     }
+    if (last_activity_weak_) {
+        JNIEnv *env = jni_utils::get_jni_env();
+        if (env) {
+            env->DeleteWeakGlobalRef(last_activity_weak_);
+        }
+        last_activity_weak_ = nullptr;
+    }
     dex_loaded_ = false;
+    style_dirty_ = true;
 }
 
 void FpsOverlayController::set_enabled(bool enabled) {
@@ -221,6 +230,7 @@ void FpsOverlayController::reload_config_if_needed_locked(JNIEnv *env) {
         config_.offset_y = offset_y->valueint;
 
     cJSON_Delete(root);
+    style_dirty_ = true;
 
     bool is_enabled = enabled_.load(std::memory_order_acquire);
     jobject act = jni_utils::get_foreground_activity(env);
@@ -228,8 +238,9 @@ void FpsOverlayController::reload_config_if_needed_locked(JNIEnv *env) {
         if (!is_enabled && overlay_class_ && hide_mid_) {
             env->CallStaticVoidMethod(overlay_class_, hide_mid_, act);
             jni_utils::clear_if_exception(env, "FpsOverlay.hide");
-        } else if (is_enabled) {
+        } else if (is_enabled && load_dex_class_locked(env)) {
             apply_configuration_locked(env, act);
+            style_dirty_ = false;
         }
         env->DeleteLocalRef(act);
     }
@@ -268,8 +279,16 @@ void FpsOverlayController::on_frame(double actual_fps, double frame_time_ms, uin
     if (!activity)
         return;
 
-    // ensure style configuration applied
-    apply_configuration_locked(env, activity);
+    // apply style only on first attach, live config reload, or foreground Activity change
+    bool activity_changed = !last_activity_weak_ || !env->IsSameObject(last_activity_weak_, activity);
+    if (style_dirty_ || activity_changed) {
+        apply_configuration_locked(env, activity);
+        if (last_activity_weak_) {
+            env->DeleteWeakGlobalRef(last_activity_weak_);
+        }
+        last_activity_weak_ = env->NewWeakGlobalRef(activity);
+        style_dirty_ = false;
+    }
 
     FpsMetrics metrics { actual_fps, frame_time_ms, target_fps };
     std::string text = TemplateFormatter::format(config_.custom_template, metrics);

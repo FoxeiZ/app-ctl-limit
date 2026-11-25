@@ -79,7 +79,7 @@ int hooked_ANativeWindow_queueBuffer(void *window, void *buffer, int fenceFd) {
             static std::atomic<uint64_t> count { 0 };
             uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
             if (c <= 5 || c % 30 == 0) {
-                LOGI("ANativeWindow_queueBuffer: count=%llu, tid=%d",
+                LOGD("ANativeWindow_queueBuffer: count=%llu, tid=%d",
                      static_cast<unsigned long long>(c), gettid());
             }
             FpsLimiterController::instance().pace_frame();
@@ -95,7 +95,7 @@ int hooked_Surface_hook_queueBuffer(void *window, void *buffer, int fenceFd) {
             static std::atomic<uint64_t> count { 0 };
             uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
             if (c <= 5 || c % 30 == 0) {
-                LOGI("Surface_hook_queueBuffer: count=%llu, tid=%d",
+                LOGD("Surface_hook_queueBuffer: count=%llu, tid=%d",
                      static_cast<unsigned long long>(c), gettid());
             }
             FpsLimiterController::instance().pace_frame();
@@ -111,7 +111,7 @@ int hooked_Surface_queueBuffer(void *surface, void *buffer, int fenceFd) {
             static std::atomic<uint64_t> count { 0 };
             uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
             if (c <= 5 || c % 30 == 0) {
-                LOGI("Surface_queueBuffer: count=%llu, tid=%d",
+                LOGD("Surface_queueBuffer: count=%llu, tid=%d",
                      static_cast<unsigned long long>(c), gettid());
             }
             FpsLimiterController::instance().pace_frame();
@@ -127,7 +127,7 @@ int hooked_BufferQueueProducer_queueBuffer(void *this_ptr, int slot, const void 
             static std::atomic<uint64_t> count { 0 };
             uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
             if (c <= 5 || c % 30 == 0) {
-                LOGI("BufferQueueProducer_queueBuffer: count=%llu, tid=%d",
+                LOGD("BufferQueueProducer_queueBuffer: count=%llu, tid=%d",
                      static_cast<unsigned long long>(c), gettid());
             }
             FpsLimiterController::instance().pace_frame();
@@ -142,7 +142,7 @@ EGLBoolean handle_egl_swap(EGLDisplay dpy, EGLSurface surf, EGLSwapBuffersFn ori
     if (scope.should_pace()) {
         uint64_t c = counter.fetch_add(1, std::memory_order_relaxed) + 1;
         if (c <= 5 || c % 30 == 0) {
-            LOGI("%s: count=%llu, tid=%d", label, static_cast<unsigned long long>(c), gettid());
+            LOGD("%s: count=%llu, tid=%d", label, static_cast<unsigned long long>(c), gettid());
         }
         FpsLimiterController::instance().pace_frame();
     }
@@ -171,7 +171,7 @@ EGLBoolean hooked_eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface surf, c
         static std::atomic<uint64_t> count { 0 };
         uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (c <= 5 || c % 30 == 0) {
-            LOGI("eglSwapBuffersWithDamageKHR: count=%llu, tid=%d",
+            LOGD("eglSwapBuffersWithDamageKHR: count=%llu, tid=%d",
                  static_cast<unsigned long long>(c), gettid());
         }
         FpsLimiterController::instance().pace_frame();
@@ -192,7 +192,7 @@ EGLBoolean hooked_eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surf, c
         static std::atomic<uint64_t> count { 0 };
         uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (c <= 5 || c % 30 == 0) {
-            LOGI("eglSwapBuffersWithDamageEXT: count=%llu, tid=%d",
+            LOGD("eglSwapBuffersWithDamageEXT: count=%llu, tid=%d",
                  static_cast<unsigned long long>(c), gettid());
         }
         FpsLimiterController::instance().pace_frame();
@@ -210,7 +210,7 @@ EGLBoolean hooked_eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface surf, EG
     static std::atomic<uint64_t> count { 0 };
     uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
     if (c <= 5 || c % 30 == 0) {
-        LOGI("eglPresentationTimeANDROID: count=%llu, tid=%d, time=%lld",
+        LOGD("eglPresentationTimeANDROID: count=%llu, tid=%d, time=%lld",
              static_cast<unsigned long long>(c), gettid(), static_cast<long long>(time));
     }
     return orig_eglPresentationTimeANDROID ? orig_eglPresentationTimeANDROID(dpy, surf, time) : EGL_TRUE;
@@ -257,7 +257,7 @@ VkResult hooked_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresen
         static std::atomic<uint64_t> count { 0 };
         uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (c <= 5 || c % 30 == 0) {
-            LOGI("vkQueuePresentKHR: count=%llu, tid=%d",
+            LOGD("vkQueuePresentKHR: count=%llu, tid=%d",
                  static_cast<unsigned long long>(c), gettid());
         }
         FpsLimiterController::instance().pace_frame();

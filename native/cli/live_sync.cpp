@@ -1,0 +1,226 @@
+#include "live_sync.hpp"
+#include "../companion/cgroup_subsystem.hpp"
+#include "../companion/cpuset_subsystem.hpp"
+#include "../config.hpp"
+#include "../thirdparty/cJSON/cJSON.h"
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <iostream>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace throttler::cli {
+
+std::vector<int> find_running_pids(const std::string &pkg) {
+    std::vector<int> pids;
+    DIR *dir = opendir("/proc");
+    if (!dir)
+        return pids;
+
+    struct dirent *entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr) {
+        if (entry->d_type != DT_DIR)
+            continue;
+        char *endptr = nullptr;
+        long pid = strtol(entry->d_name, &endptr, 10);
+        if (endptr == entry->d_name || *endptr != '\0')
+            continue;
+
+        std::string cmdline_path = std::string("/proc/") + entry->d_name + "/cmdline";
+        FILE *fp = fopen(cmdline_path.c_str(), "r");
+        if (fp) {
+            char buf[256] = { 0 };
+            size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+            fclose(fp);
+            if (n >= pkg.length() && strncmp(buf, pkg.c_str(), pkg.length()) == 0) {
+                char boundary = buf[pkg.length()];
+                if (boundary == '\0' || boundary == ':') {
+                    pids.push_back(static_cast<int>(pid));
+                }
+            }
+        }
+    }
+    closedir(dir);
+    return pids;
+}
+
+void apply_threads_affinity(int pid, const cpu_set_t *set) {
+    std::string task_dir = "/proc/" + std::to_string(pid) + "/task";
+    DIR *dir = opendir(task_dir.c_str());
+    if (!dir)
+        return;
+
+    struct dirent *entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr) {
+        if (entry->d_type != DT_DIR)
+            continue;
+        char *endptr = nullptr;
+        long tid = strtol(entry->d_name, &endptr, 10);
+        if (endptr == entry->d_name || *endptr != '\0')
+            continue;
+
+        sched_setaffinity(static_cast<pid_t>(tid), sizeof(cpu_set_t), set);
+    }
+    closedir(dir);
+}
+
+void reset_threads_affinity(int pid) {
+    cpu_set_t all_cpus;
+    CPU_ZERO(&all_cpus);
+    for (int i = 0; i < 64; ++i) {
+        CPU_SET(i, &all_cpus);
+    }
+    apply_threads_affinity(pid, &all_cpus);
+}
+
+void sync_overlay_cache_file(const std::string &pkg, const OverlayConfig &overlay,
+                             const ResolutionConfig *resolution) {
+    std::string cache_dir = "/data/data/" + pkg + "/cache";
+    struct stat st;
+    if (stat(cache_dir.c_str(), &st) != 0) {
+        return;
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "enabled", overlay.enabled);
+    cJSON_AddNumberToObject(root, "alignment", static_cast<int>(overlay.alignment));
+    cJSON_AddNumberToObject(root, "font_size", static_cast<int>(overlay.font_size));
+    cJSON_AddNumberToObject(root, "text_color", static_cast<int>(overlay.text_color));
+    cJSON_AddNumberToObject(root, "bg_color", static_cast<int>(overlay.bg_color));
+    cJSON_AddNumberToObject(root, "border_color", static_cast<int>(overlay.border_color));
+    cJSON_AddNumberToObject(root, "shadow_color", static_cast<int>(overlay.shadow_color));
+    cJSON_AddNumberToObject(root, "bg_opacity", overlay.bg_opacity);
+    cJSON_AddNumberToObject(root, "border_opacity", overlay.border_opacity);
+    cJSON_AddNumberToObject(root, "shadow_opacity", overlay.shadow_opacity);
+    cJSON_AddNumberToObject(root, "update_interval_ms", overlay.update_interval_ms);
+    cJSON_AddNumberToObject(root, "offset_x", overlay.offset_x);
+    cJSON_AddNumberToObject(root, "offset_y", overlay.offset_y);
+    cJSON_AddStringToObject(root, "template", overlay.custom_template);
+
+    if (resolution) {
+        cJSON *res_obj = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res_obj, "enabled", resolution->enabled);
+        cJSON_AddNumberToObject(res_obj, "scale", resolution->scale);
+        cJSON_AddNumberToObject(res_obj, "fixed_width", resolution->fixed_width);
+        cJSON_AddNumberToObject(res_obj, "fixed_height", resolution->fixed_height);
+        cJSON_AddStringToObject(res_obj, "mode", resolution_mode_to_str(resolution->mode));
+        cJSON_AddItemToObject(root, "resolution", res_obj);
+    }
+
+    char *json_txt = cJSON_Print(root);
+    if (!json_txt) {
+        cJSON_Delete(root);
+        return;
+    }
+
+    std::string file_path = cache_dir + "/throttler_overlay.json";
+    std::string tmp_path = file_path + ".tmp";
+
+    FILE *fp = fopen(tmp_path.c_str(), "w");
+    if (fp) {
+        fputs(json_txt, fp);
+        fflush(fp);
+        fsync(fileno(fp));
+        fclose(fp);
+        chown(tmp_path.c_str(), st.st_uid, st.st_gid);
+        chmod(tmp_path.c_str(), 0644);
+        rename(tmp_path.c_str(), file_path.c_str());
+    }
+    free(json_txt);
+    cJSON_Delete(root);
+}
+
+void apply_live_updates(const std::string &pkg, const AppConfig &cfg) {
+    sync_overlay_cache_file(pkg, cfg.overlay, &cfg.resolution);
+
+    std::vector<int> pids = find_running_pids(pkg);
+    if (pids.empty()) {
+        std::cout << "note: process " << pkg << " is not currently running\n";
+        return;
+    }
+
+    CgroupSubsystem cgroup;
+    cgroup.init();
+
+    CpusetSubsystem cpuset;
+    cpuset.init();
+
+    for (int pid : pids) {
+        if (cfg.cpu_quota.enabled) {
+            if (cgroup.apply_to_process(pid, cfg)) {
+                std::cout << "live updated cgroup quota for PID " << pid << " (" << pkg << ")\n";
+            }
+        } else {
+            if (cgroup.unthrottle_process(pid, pkg)) {
+                std::cout << "live unthrottled cgroup quota for PID " << pid << " (" << pkg << ")\n";
+            }
+        }
+
+        if (cfg.affinity.enabled) {
+            if (cpuset.apply_to_process(pid, cfg)) {
+                std::cout << "live updated cpuset affinity for PID " << pid << " (" << pkg << ")\n";
+            }
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            for (int i = 0; i < 64; ++i) {
+                if (cfg.affinity.mask & (1ULL << i)) {
+                    CPU_SET(i, &cs);
+                }
+            }
+            apply_threads_affinity(pid, &cs);
+        } else {
+            if (cpuset.unthrottle_process(pid, pkg)) {
+                std::cout << "live unthrottled cpuset affinity for PID " << pid << " (" << pkg << ")\n";
+            }
+            reset_threads_affinity(pid);
+        }
+
+        // live update fps limiter and overlay via real-time signal
+        union sigval val;
+        val.sival_int = cfg.fps_limit.enabled ? static_cast<int>(cfg.fps_limit.target_fps) : 0;
+        int sig = get_fps_signal();
+        if (sigqueue(pid, sig, val) == 0) {
+            std::cout << "live updated FPS limit to "
+                      << (cfg.fps_limit.enabled ? (std::to_string(cfg.fps_limit.target_fps) + " fps") : "disabled")
+                      << " and synced overlay for PID " << pid << " (" << pkg << ")\n";
+        } else {
+            std::cerr << "warning: sigqueue failed for PID " << pid << ": " << strerror(errno) << "\n";
+        }
+    }
+}
+
+void unthrottle_live_app(const std::string &pkg) {
+    OverlayConfig disabled_overlay;
+    disabled_overlay.enabled = false;
+    ResolutionConfig disabled_res;
+    disabled_res.enabled = false;
+    disabled_res.scale = 1.0f;
+    sync_overlay_cache_file(pkg, disabled_overlay, &disabled_res);
+
+    std::vector<int> pids = find_running_pids(pkg);
+    if (pids.empty())
+        return;
+
+    CgroupSubsystem cgroup;
+    cgroup.init();
+
+    CpusetSubsystem cpuset;
+    cpuset.init();
+
+    for (int pid : pids) {
+        cgroup.unthrottle_process(pid, pkg);
+        cpuset.unthrottle_process(pid, pkg);
+        reset_threads_affinity(pid);
+
+        union sigval val;
+        val.sival_int = 0;
+        sigqueue(pid, get_fps_signal(), val);
+    }
+}
+
+} // namespace throttler::cli
