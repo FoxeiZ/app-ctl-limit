@@ -11,11 +11,12 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import java.lang.ref.WeakReference;
 
 public class FpsOverlay {
     private static final String VIEW_TAG = "zygisk_throttler_fps_overlay";
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
-    private static TextView sTextView = null;
+    private static WeakReference<TextView> sTextViewRef = null;
 
     private static int sAlignment = 0;
     private static int sFontSizeSp = 13;
@@ -26,6 +27,10 @@ public class FpsOverlay {
     private static int sShadowColor = 0x80000000;
     private static int sOffsetX = 0;
     private static int sOffsetY = 0;
+
+    private static TextView getCurrentTextView() {
+        return (sTextViewRef != null) ? sTextViewRef.get() : null;
+    }
 
     private static int resolveColor(int colorIndex, int opacityPercent) {
         int clampedOpacity = Math.max(0, Math.min(100, opacityPercent));
@@ -143,9 +148,10 @@ public class FpsOverlay {
 
         sHandler.post(() -> {
             try {
-                if (sTextView != null) {
-                    applyStyle(sTextView, activity);
-                    sTextView.setLayoutParams(createLayoutParams(activity));
+                TextView tv = getCurrentTextView();
+                if (tv != null) {
+                    applyStyle(tv, activity);
+                    tv.setLayoutParams(createLayoutParams(activity));
                 }
             } catch (Throwable ignored) {}
         });
@@ -157,20 +163,22 @@ public class FpsOverlay {
         sHandler.post(() -> {
             try {
                 ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
-                if (sTextView == null || sTextView.getParent() != decor) {
+                TextView tv = getCurrentTextView();
+                if (tv == null || tv.getParent() != decor) {
                     TextView existing = decor.findViewWithTag(VIEW_TAG);
                     if (existing != null) {
-                        sTextView = existing;
+                        tv = existing;
                     } else {
-                        sTextView = new TextView(activity);
-                        sTextView.setTag(VIEW_TAG);
-                        decor.addView(sTextView, createLayoutParams(activity));
+                        tv = new TextView(activity);
+                        tv.setTag(VIEW_TAG);
+                        decor.addView(tv, createLayoutParams(activity));
                     }
-                    applyStyle(sTextView, activity);
+                    sTextViewRef = new WeakReference<>(tv);
+                    applyStyle(tv, activity);
                 }
 
-                sTextView.setText(text);
-                sTextView.setVisibility(View.VISIBLE);
+                tv.setText(text);
+                tv.setVisibility(View.VISIBLE);
             } catch (Throwable ignored) {}
         });
     }
@@ -180,11 +188,11 @@ public class FpsOverlay {
 
         sHandler.post(() -> {
             try {
-                if (sTextView != null) {
-                    sTextView.setVisibility(View.GONE);
+                TextView tv = getCurrentTextView();
+                if (tv != null) {
+                    tv.setVisibility(View.GONE);
                 }
             } catch (Throwable ignored) {}
         });
     }
 }
-

@@ -5,23 +5,26 @@
 #include <cstring>
 #include <signal.h>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 
 namespace throttler {
 
 // real-time signal offset for live fps updates
 inline int get_fps_signal() {
+#ifdef SIGRTMIN
     return SIGRTMIN + 5;
+#else
+    return 46;
+#endif
 }
 
 constexpr uint32_t IPC_MAGIC = 0x5A594754; // zygt
-constexpr uint16_t IPC_VERSION = 3;
+constexpr uint16_t IPC_VERSION = 4;
 
 enum IpcCommand : uint16_t {
     CMD_CHECK_APP = 1,
-    CMD_APPLY_ROOT = 2,
-    CMD_PING = 3,
-    CMD_LIVE_UPDATE = 4
+    CMD_APPLY_ROOT = 2
 };
 
 enum class OverlayAlignment : uint8_t {
@@ -127,8 +130,7 @@ struct ThrottlerConfig {
     std::unordered_map<std::string, AppConfig> apps;
 };
 
-#pragma pack(push, 1)
-
+// naturally aligned fixed-width IPC wire structures
 struct IpcHeader {
     uint32_t magic;
     uint16_t version;
@@ -141,15 +143,21 @@ struct IpcCheckAppReq {
 };
 
 struct IpcCheckAppResp {
-    uint8_t should_throttle;
-    uint8_t fps_enabled;
-    uint32_t target_fps;
-    uint8_t affinity_enabled;
     uint64_t affinity_mask;
-    char affinity_cores[32];
-    uint8_t cgroup_enabled;
+    uint32_t target_fps;
     uint32_t period_us;
     uint32_t quota_us;
+    uint32_t overlay_update_interval_ms;
+    int32_t overlay_offset_x;
+    int32_t overlay_offset_y;
+    float resolution_scale;
+    int32_t resolution_fixed_width;
+    int32_t resolution_fixed_height;
+    uint32_t texture_max_dimension;
+    uint8_t should_throttle;
+    uint8_t fps_enabled;
+    uint8_t affinity_enabled;
+    uint8_t cgroup_enabled;
     uint8_t overlay_enabled;
     uint8_t overlay_alignment;
     uint8_t overlay_font_size;
@@ -160,35 +168,30 @@ struct IpcCheckAppResp {
     uint8_t overlay_bg_opacity;
     uint8_t overlay_border_opacity;
     uint8_t overlay_shadow_opacity;
-    uint32_t overlay_update_interval_ms;
-    int32_t overlay_offset_x;
-    int32_t overlay_offset_y;
-    char overlay_template[128];
     uint8_t gpu_spoof_enabled;
+    uint8_t resolution_enabled;
+    uint8_t resolution_mode;
+    uint8_t texture_enabled;
+    uint8_t texture_downscale_factor;
+    uint8_t texture_force_16bit;
+    char affinity_cores[32];
+    char overlay_template[128];
     char gpu_vendor[64];
     char gpu_renderer[128];
     char gpu_version[64];
     char gpu_extensions[256];
     char device_model[64];
     char device_manufacturer[64];
-    uint8_t resolution_enabled;
-    float resolution_scale;
-    int32_t resolution_fixed_width;
-    int32_t resolution_fixed_height;
-    uint8_t resolution_mode;
-    uint8_t texture_enabled;
-    uint8_t texture_downscale_factor;
-    uint32_t texture_max_dimension;
-    uint8_t texture_force_16bit;
 };
 
 struct IpcApplyRootReq {
     int32_t pid;
-    char package_name[128];
-    uint8_t cgroup_enabled;
     uint32_t period_us;
     uint32_t quota_us;
+    uint8_t cgroup_enabled;
     uint8_t cpuset_enabled;
+    uint8_t reserved[2];
+    char package_name[128];
     char cpuset_cores[32];
 };
 
@@ -197,7 +200,11 @@ struct IpcApplyRootResp {
     char error_msg[64];
 };
 
-#pragma pack(pop)
+static_assert(std::is_trivially_copyable_v<IpcHeader>);
+static_assert(std::is_trivially_copyable_v<IpcCheckAppReq>);
+static_assert(std::is_trivially_copyable_v<IpcCheckAppResp>);
+static_assert(std::is_trivially_copyable_v<IpcApplyRootReq>);
+static_assert(std::is_trivially_copyable_v<IpcApplyRootResp>);
 
 } // namespace throttler
 

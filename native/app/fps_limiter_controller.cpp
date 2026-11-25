@@ -186,6 +186,7 @@ void FpsLimiterController::pace_frame() {
             if (frame_delta_ns < 1000000ULL) {
                 run_callbacks = has_pending;
             } else {
+                bool did_sleep = false;
                 if (is_enabled && frame_interval_ns_ > 0) {
                     uint64_t target_ns = last_presentation_ns_ + frame_interval_ns_;
                     if (now_ns > target_ns + frame_interval_ns_) {
@@ -193,6 +194,7 @@ void FpsLimiterController::pace_frame() {
                     } else if (now_ns < target_ns) {
                         sleep_until_ns(target_ns);
                         last_presentation_ns_ = target_ns;
+                        did_sleep = true;
                     } else {
                         last_presentation_ns_ = target_ns;
                     }
@@ -202,7 +204,7 @@ void FpsLimiterController::pace_frame() {
 
                 frame_count_++;
                 fps_window_frames_++;
-                uint64_t current_ns = get_monotonic_ns();
+                uint64_t current_ns = did_sleep ? get_monotonic_ns() : now_ns;
 
                 // update overlay metrics window every 500ms
                 uint64_t window_elapsed_ns = current_ns - fps_window_start_ns_;

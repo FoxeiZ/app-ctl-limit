@@ -41,11 +41,15 @@ using VkCreateAndroidSurfaceKHRFn = VkResult (*)(VkInstance, const VkAndroidSurf
 using SurfaceSetScalingModeFn = int (*)(void *, int);
 using GlViewportFn = void (*)(GLint, GLint, GLsizei, GLsizei);
 using GlScissorFn = void (*)(GLint, GLint, GLsizei, GLsizei);
+using GlBindFramebufferFn = void (*)(GLenum, GLuint);
 using GlGetIntegervFn = void (*)(GLenum, GLint *);
 
 SurfaceSetScalingModeFn s_surface_setScalingMode = nullptr;
 WindowRefFn s_nw_acquire = nullptr;
 WindowRefFn s_nw_release = nullptr;
+
+thread_local GLuint t_bound_draw_fbo = 0;
+thread_local bool t_fbo_tracked = false;
 
 SetBuffersGeometryFn orig_nw_setBuffersGeometry = nullptr;
 SetBuffersGeometryFn orig_android_setBuffersGeometry = nullptr;
@@ -73,7 +77,29 @@ VkCreateAndroidSurfaceKHRFn orig_vkCreateAndroidSurfaceKHR = nullptr;
 
 GlViewportFn orig_glViewport = nullptr;
 GlScissorFn orig_glScissor = nullptr;
+GlBindFramebufferFn orig_glBindFramebuffer = nullptr;
 GlGetIntegervFn orig_glGetIntegerv = nullptr;
+
+GLint get_current_draw_fbo() {
+    if (t_fbo_tracked) {
+        return static_cast<GLint>(t_bound_draw_fbo);
+    }
+    GLint current_fbo = 0;
+    if (orig_glGetIntegerv) {
+        orig_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &current_fbo);
+    }
+    return current_fbo;
+}
+
+void hooked_glBindFramebuffer(GLenum target, GLuint framebuffer) {
+    if (target == GL_FRAMEBUFFER || target == 0x8CA9 /* GL_DRAW_FRAMEBUFFER */) {
+        t_bound_draw_fbo = framebuffer;
+        t_fbo_tracked = true;
+    }
+    if (orig_glBindFramebuffer) {
+        orig_glBindFramebuffer(target, framebuffer);
+    }
+}
 
 void acquire_window_ref(ANativeWindow *window) {
     if (window && s_nw_acquire) {
@@ -259,11 +285,7 @@ VkResult hooked_vkCreateAndroidSurfaceKHR(VkInstance instance, const VkAndroidSu
 void hooked_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
     ResolutionConfig cfg = ResolutionController::instance().get_config();
     if (cfg.enabled && cfg.mode == ResolutionMode::VIEWPORT) {
-        GLint current_fbo = 0;
-        if (orig_glGetIntegerv) {
-            orig_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &current_fbo);
-        }
-        if (current_fbo == 0) {
+        if (get_current_draw_fbo() == 0) {
             int32_t active_w = ResolutionController::instance().get_active_width();
             int32_t active_h = ResolutionController::instance().get_active_height();
             int32_t orig_w = ResolutionController::instance().get_orig_width();
@@ -280,7 +302,7 @@ void hooked_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
                 static std::atomic<uint64_t> s_vp_count { 0 };
                 uint64_t c = s_vp_count.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (c <= 5 || c % 120 == 0) {
-                    LOGI("glViewport clamped FBO 0: (%d,%d %dx%d) -> (%d,%d %dx%d)",
+                    LOGD("glViewport clamped FBO 0: (%d,%d %dx%d) -> (%d,%d %dx%d)",
                          x, y, width, height, nx, ny, nw, nh);
                 }
                 if (orig_glViewport) {
@@ -298,11 +320,7 @@ void hooked_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
 void hooked_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
     ResolutionConfig cfg = ResolutionController::instance().get_config();
     if (cfg.enabled && cfg.mode == ResolutionMode::VIEWPORT) {
-        GLint current_fbo = 0;
-        if (orig_glGetIntegerv) {
-            orig_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &current_fbo);
-        }
-        if (current_fbo == 0) {
+        if (get_current_draw_fbo() == 0) {
             int32_t active_w = ResolutionController::instance().get_active_width();
             int32_t active_h = ResolutionController::instance().get_active_height();
             int32_t orig_w = ResolutionController::instance().get_orig_width();
@@ -361,7 +379,7 @@ void *hooked_setDestinationFrame(void *this_ptr, const void *sc, const AndroidRe
             static std::atomic<uint64_t> s_log_count { 0 };
             uint64_t c = s_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
             if (c <= 5 || c % 60 == 0) {
-                LOGI("BLAST setDestinationFrame: intercepted [%d,%d - %d,%d] (%dx%d) -> expanded to [%d,%d - %d,%d] (%dx%d)",
+                LOGD("BLAST setDestinationFrame: intercepted [%d,%d - %d,%d] (%dx%d) -> expanded to [%d,%d - %d,%d] (%dx%d)",
                      dst.left, dst.top, dst.right, dst.bottom, w, h,
                      dst.left, dst.top, dst.left + orig_w, dst.top + orig_h, orig_w, orig_h);
             }
@@ -862,7 +880,11 @@ void ResolutionController::install_hooks() {
                     reinterpret_cast<void *>(hooked_android_ANativeWindow_fromSurface),
                     reinterpret_cast<void **>(&orig_android_fromSurface));
 
-    // hook GLES viewport and scissor
+    // hook GLES viewport, scissor, and framebuffer binding
+    reg.hook_symbol("libGLESv2.so", "glBindFramebuffer",
+                    reinterpret_cast<void *>(hooked_glBindFramebuffer),
+                    reinterpret_cast<void **>(&orig_glBindFramebuffer));
+
     reg.hook_symbol("libGLESv2.so", "glViewport",
                     reinterpret_cast<void *>(hooked_glViewport),
                     reinterpret_cast<void **>(&orig_glViewport));

@@ -37,7 +37,9 @@ private:
     jmethodID configure_mid_ = nullptr;
     jmethodID update_text_mid_ = nullptr;
     jmethodID hide_mid_ = nullptr;
+    jweak last_activity_weak_ = nullptr;
     bool dex_loaded_ = false;
+    bool style_dirty_ = true;
 
     bool load_dex_class_locked(JNIEnv *env);
     void reload_config_if_needed_locked(JNIEnv *env);

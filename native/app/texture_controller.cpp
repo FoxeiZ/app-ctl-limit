@@ -86,6 +86,43 @@ void convert_rgb888_to_rgb565(const uint8_t *src, int w, int h, int unpack_align
     }
 }
 
+void downsample_and_convert_rgba4444(const uint8_t *src, int src_w, int src_h,
+                                     int unpack_align, uint8_t *dst, int dst_w, int dst_h) {
+    size_t src_stride = aligned_row_bytes(src_w, 4, unpack_align);
+    size_t dst_stride = aligned_row_bytes(dst_w, 2, unpack_align);
+    for (int y = 0; y < dst_h; ++y) {
+        int sy = (y * src_h) / dst_h;
+        const uint8_t *src_row = src + static_cast<size_t>(sy) * src_stride;
+        auto *dst_row = reinterpret_cast<uint16_t *>(dst + static_cast<size_t>(y) * dst_stride);
+        for (int x = 0; x < dst_w; ++x) {
+            int sx = (x * src_w) / dst_w;
+            uint8_t r = src_row[sx * 4 + 0];
+            uint8_t g = src_row[sx * 4 + 1];
+            uint8_t b = src_row[sx * 4 + 2];
+            uint8_t a = src_row[sx * 4 + 3];
+            dst_row[x] = static_cast<uint16_t>(((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | (a >> 4));
+        }
+    }
+}
+
+void downsample_and_convert_rgb565(const uint8_t *src, int src_w, int src_h,
+                                   int unpack_align, uint8_t *dst, int dst_w, int dst_h) {
+    size_t src_stride = aligned_row_bytes(src_w, 3, unpack_align);
+    size_t dst_stride = aligned_row_bytes(dst_w, 2, unpack_align);
+    for (int y = 0; y < dst_h; ++y) {
+        int sy = (y * src_h) / dst_h;
+        const uint8_t *src_row = src + static_cast<size_t>(sy) * src_stride;
+        auto *dst_row = reinterpret_cast<uint16_t *>(dst + static_cast<size_t>(y) * dst_stride);
+        for (int x = 0; x < dst_w; ++x) {
+            int sx = (x * src_w) / dst_w;
+            uint8_t r = src_row[sx * 3 + 0];
+            uint8_t g = src_row[sx * 3 + 1];
+            uint8_t b = src_row[sx * 3 + 2];
+            dst_row[x] = static_cast<uint16_t>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        }
+    }
+}
+
 bool has_non_standard_unpack_state(int &out_align) {
     out_align = 4;
     if (!s_glGetIntegerv) {
@@ -176,33 +213,45 @@ void handle_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         }
 
         int channels = (format == GL_RGBA) ? 4 : 3;
-        std::vector<uint8_t> downscaled;
-        const uint8_t *final_src = static_cast<const uint8_t *>(pixels);
+        const auto *src_bytes = static_cast<const uint8_t *>(pixels);
+        bool needs_resize = (target_w != width || target_h != height);
 
-        if (target_w != width || target_h != height) {
-            size_t dst_bytes = aligned_row_bytes(target_w, channels, unpack_align) * static_cast<size_t>(target_h);
-            downscaled.resize(dst_bytes);
-            downsample_pixels(final_src, width, height, channels, unpack_align, downscaled.data(), target_w, target_h);
-            final_src = downscaled.data();
-        }
+        // reuse thread-local scratch buffers to avoid per-upload heap churn
+        static thread_local std::vector<uint8_t> t_scratch;
 
-        // 16-bit format conversion
+        // single-pass fused downsample + 16-bit conversion when force_16bit is active
         if (cfg.force_16bit) {
             size_t dst16_bytes = aligned_row_bytes(target_w, 2, unpack_align) * static_cast<size_t>(target_h);
-            std::vector<uint8_t> converted_16bit(dst16_bytes);
+            t_scratch.resize(dst16_bytes);
             GLint out_internal = resolve_16bit_internalformat(internalformat, format);
             if (format == GL_RGBA) {
-                convert_rgba8888_to_rgba4444(final_src, target_w, target_h, unpack_align, converted_16bit.data());
+                if (needs_resize) {
+                    downsample_and_convert_rgba4444(src_bytes, width, height, unpack_align, t_scratch.data(), target_w, target_h);
+                } else {
+                    convert_rgba8888_to_rgba4444(src_bytes, target_w, target_h, unpack_align, t_scratch.data());
+                }
                 orig_fn(target, level, out_internal, target_w, target_h, border,
-                        GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, converted_16bit.data());
+                        GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, t_scratch.data());
                 return;
             }
             if (format == GL_RGB) {
-                convert_rgb888_to_rgb565(final_src, target_w, target_h, unpack_align, converted_16bit.data());
+                if (needs_resize) {
+                    downsample_and_convert_rgb565(src_bytes, width, height, unpack_align, t_scratch.data(), target_w, target_h);
+                } else {
+                    convert_rgb888_to_rgb565(src_bytes, target_w, target_h, unpack_align, t_scratch.data());
+                }
                 orig_fn(target, level, out_internal, target_w, target_h, border,
-                        GL_RGB, GL_UNSIGNED_SHORT_5_6_5, converted_16bit.data());
+                        GL_RGB, GL_UNSIGNED_SHORT_5_6_5, t_scratch.data());
                 return;
             }
+        }
+
+        const uint8_t *final_src = src_bytes;
+        if (needs_resize) {
+            size_t dst_bytes = aligned_row_bytes(target_w, channels, unpack_align) * static_cast<size_t>(target_h);
+            t_scratch.resize(dst_bytes);
+            downsample_pixels(src_bytes, width, height, channels, unpack_align, t_scratch.data(), target_w, target_h);
+            final_src = t_scratch.data();
         }
 
         orig_fn(target, level, internalformat, target_w, target_h, border, format, type, final_src);
