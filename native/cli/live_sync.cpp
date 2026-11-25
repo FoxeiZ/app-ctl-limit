@@ -9,12 +9,39 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fstream>
 #include <iostream>
 #include <signal.h>
+#include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace throttler::cli {
+
+static bool process_catches_signal(int pid, int sig) {
+    if (sig <= 0 || sig > 64)
+        return false;
+
+    std::string status_path = "/proc/" + std::to_string(pid) + "/status";
+    std::ifstream ifs(status_path);
+    if (!ifs.is_open())
+        return false;
+
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.rfind("SigCgt:", 0) == 0) {
+            const char *hex = line.c_str() + 7;
+            while (*hex == ' ' || *hex == '\t')
+                ++hex;
+            char *end = nullptr;
+            unsigned long long mask = strtoull(hex, &end, 16);
+            if (end == hex)
+                return false;
+            return (mask & (1ULL << static_cast<unsigned int>(sig - 1))) != 0;
+        }
+    }
+    return false;
+}
 
 std::vector<int> find_running_pids(const std::string &pkg) {
     std::vector<int> pids;
@@ -180,10 +207,16 @@ void apply_live_updates(const std::string &pkg, const AppConfig &cfg) {
             reset_threads_affinity(pid);
         }
 
-        // live update fps limiter and overlay via real-time signal
+        // live update fps limiter and overlay via real-time signal only if the process catches it
+        int sig = get_fps_signal();
+        if (!process_catches_signal(pid, sig)) {
+            std::cout << "note: PID " << pid << " (" << pkg
+                      << ") does not catch live-update signal; restart the app to apply in-process hooks\n";
+            continue;
+        }
+
         union sigval val;
         val.sival_int = cfg.fps_limit.enabled ? static_cast<int>(cfg.fps_limit.target_fps) : 0;
-        int sig = get_fps_signal();
         if (sigqueue(pid, sig, val) == 0) {
             std::cout << "live updated FPS limit to "
                       << (cfg.fps_limit.enabled ? (std::to_string(cfg.fps_limit.target_fps) + " fps") : "disabled")
@@ -212,14 +245,17 @@ void unthrottle_live_app(const std::string &pkg) {
     CpusetSubsystem cpuset;
     cpuset.init();
 
+    int sig = get_fps_signal();
     for (int pid : pids) {
         cgroup.unthrottle_process(pid, pkg);
         cpuset.unthrottle_process(pid, pkg);
         reset_threads_affinity(pid);
 
-        union sigval val;
-        val.sival_int = 0;
-        sigqueue(pid, get_fps_signal(), val);
+        if (process_catches_signal(pid, sig)) {
+            union sigval val;
+            val.sival_int = 0;
+            sigqueue(pid, sig, val);
+        }
     }
 }
 

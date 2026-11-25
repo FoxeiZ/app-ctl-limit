@@ -12,6 +12,7 @@ namespace throttler {
 constexpr const char *DEFAULT_CONFIG_PATH = "/data/adb/modules/zygisk_throttler/config.json";
 
 uint64_t parse_cores_mask(const char *cores_str);
+std::string format_cores_list(uint64_t mask);
 int count_mask_cores(uint64_t mask);
 int get_effective_core_count(const AffinityConfig &affinity);
 uint32_t calculate_quota_us(uint32_t period_us, uint32_t utilization_percent, int num_cores);

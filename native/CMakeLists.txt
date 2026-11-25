@@ -79,7 +79,7 @@ add_library(${MODULE_NAME} SHARED
     app/texture_controller.cpp
 )
 target_compile_definitions(${MODULE_NAME} PRIVATE ZYGISK_THROTTLER_DEBUG=$<IF:$<CONFIG:Debug>,1,0>)
-target_link_libraries(${MODULE_NAME} PRIVATE shadowhook_static cjson_static log EGL vulkan dl)
+target_link_libraries(${MODULE_NAME} PRIVATE shadowhook_static cjson_static log dl)
 strip_and_move(${MODULE_NAME})
 
 # standalone zctl cli utility

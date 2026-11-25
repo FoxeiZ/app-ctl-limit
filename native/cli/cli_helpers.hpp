@@ -12,6 +12,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <sys/stat.h>
 
 namespace throttler::cli {
 
@@ -100,7 +101,13 @@ template <typename MutatorFn>
 int with_edit_config(const ParsedArgs &args, const char *subsystem_label,
                      bool trigger_live_sync, MutatorFn &&mutator) {
     auto &mgr = ConfigManager::instance();
-    mgr.load_from_file();
+    struct stat cfg_st;
+    bool config_exists = (stat(DEFAULT_CONFIG_PATH, &cfg_st) == 0);
+    if (!mgr.load_from_file() && config_exists) {
+        std::cerr << "error: existing config at " << DEFAULT_CONFIG_PATH
+                  << " could not be loaded or parsed; aborting to avoid overwriting\n";
+        return 1;
+    }
 
     auto pkg_opt = resolve_package(args);
     bool is_app = pkg_opt.has_value();
