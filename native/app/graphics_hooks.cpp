@@ -98,80 +98,71 @@ struct PresentationScope {
 };
 
 int hooked_ANativeWindow_queueBuffer(void *window, void *buffer, int fenceFd) {
-    if (!s_has_egl_or_vk.load(std::memory_order_relaxed) && !is_main_thread()) {
-        PresentationScope scope;
-        if (scope.should_pace()) {
-            static std::atomic<uint64_t> count { 0 };
-            uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (c <= 5 || c % 30 == 0) {
-                LOGD("ANativeWindow_queueBuffer: count=%llu, tid=%d",
-                     static_cast<unsigned long long>(c), gettid());
-            }
-            FpsLimiterController::instance().pace_frame(true);
+    PresentationScope scope;
+    if (scope.should_pace() && !s_has_egl_or_vk.load(std::memory_order_relaxed) && !is_main_thread()) {
+        static std::atomic<uint64_t> count { 0 };
+        uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 30 == 0) {
+            LOGD("ANativeWindow_queueBuffer: count=%llu, tid=%d",
+                 static_cast<unsigned long long>(c), gettid());
         }
+        FpsLimiterController::instance().pace_frame(true);
     }
     return orig_ANativeWindow_queueBuffer ? orig_ANativeWindow_queueBuffer(window, buffer, fenceFd) : 0;
 }
 
 int hooked_Surface_hook_queueBuffer(void *window, void *buffer, int fenceFd) {
-    if (!s_has_egl_or_vk.load(std::memory_order_relaxed) && !is_main_thread()) {
-        PresentationScope scope;
-        if (scope.should_pace()) {
-            static std::atomic<uint64_t> count { 0 };
-            uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (c <= 5 || c % 30 == 0) {
-                LOGD("Surface_hook_queueBuffer: count=%llu, tid=%d",
-                     static_cast<unsigned long long>(c), gettid());
-            }
-            FpsLimiterController::instance().pace_frame(true);
+    PresentationScope scope;
+    if (scope.should_pace() && !s_has_egl_or_vk.load(std::memory_order_relaxed) && !is_main_thread()) {
+        static std::atomic<uint64_t> count { 0 };
+        uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 30 == 0) {
+            LOGD("Surface_hook_queueBuffer: count=%llu, tid=%d",
+                 static_cast<unsigned long long>(c), gettid());
         }
+        FpsLimiterController::instance().pace_frame(true);
     }
     return orig_Surface_hook_queueBuffer ? orig_Surface_hook_queueBuffer(window, buffer, fenceFd) : 0;
 }
 
 int hooked_Surface_queueBuffer(void *surface, void *buffer, int fenceFd) {
-    if (!s_has_egl_or_vk.load(std::memory_order_relaxed) && !is_main_thread()) {
-        PresentationScope scope;
-        if (scope.should_pace()) {
-            static std::atomic<uint64_t> count { 0 };
-            uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (c <= 5 || c % 30 == 0) {
-                LOGD("Surface_queueBuffer: count=%llu, tid=%d",
-                     static_cast<unsigned long long>(c), gettid());
-            }
-            FpsLimiterController::instance().pace_frame(true);
+    PresentationScope scope;
+    if (scope.should_pace() && !s_has_egl_or_vk.load(std::memory_order_relaxed) && !is_main_thread()) {
+        static std::atomic<uint64_t> count { 0 };
+        uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 30 == 0) {
+            LOGD("Surface_queueBuffer: count=%llu, tid=%d",
+                 static_cast<unsigned long long>(c), gettid());
         }
+        FpsLimiterController::instance().pace_frame(true);
     }
     return orig_Surface_queueBuffer ? orig_Surface_queueBuffer(surface, buffer, fenceFd) : 0;
 }
 
 int hooked_BufferQueueProducer_queueBuffer(void *this_ptr, int slot, const void *input, void *output) {
-    if (!s_has_egl_or_vk.load(std::memory_order_relaxed) && !is_main_thread()) {
-        PresentationScope scope;
-        if (scope.should_pace()) {
-            static std::atomic<uint64_t> count { 0 };
-            uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (c <= 5 || c % 30 == 0) {
-                LOGD("BufferQueueProducer_queueBuffer: count=%llu, tid=%d",
-                     static_cast<unsigned long long>(c), gettid());
-            }
-            FpsLimiterController::instance().pace_frame(true);
+    PresentationScope scope;
+    if (scope.should_pace() && !s_has_egl_or_vk.load(std::memory_order_relaxed) && !is_main_thread()) {
+        static std::atomic<uint64_t> count { 0 };
+        uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 30 == 0) {
+            LOGD("BufferQueueProducer_queueBuffer: count=%llu, tid=%d",
+                 static_cast<unsigned long long>(c), gettid());
         }
+        FpsLimiterController::instance().pace_frame(true);
     }
     return orig_BufferQueueProducer_queueBuffer ? orig_BufferQueueProducer_queueBuffer(this_ptr, slot, input, output) : 0;
 }
 
 EGLBoolean handle_egl_swap(EGLDisplay dpy, EGLSurface surf, EGLSwapBuffersFn orig_fn, const char *label, std::atomic<uint64_t> &counter) {
+    // keep PresentationScope alive across orig_fn so nested vendor eglSwapBuffers/queueBuffer calls are skipped
+    PresentationScope scope;
     s_has_egl_or_vk.store(true, std::memory_order_relaxed);
-    if (should_pace_graphics_thread()) {
-        PresentationScope scope;
-        if (scope.should_pace()) {
-            uint64_t c = counter.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (c <= 5 || c % 30 == 0) {
-                LOGD("%s: count=%llu, tid=%d", label, static_cast<unsigned long long>(c), gettid());
-            }
-            FpsLimiterController::instance().pace_frame(false);
+    if (scope.should_pace() && should_pace_graphics_thread()) {
+        uint64_t c = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 30 == 0) {
+            LOGD("%s: count=%llu, tid=%d", label, static_cast<unsigned long long>(c), gettid());
         }
+        FpsLimiterController::instance().pace_frame(false);
     }
     return orig_fn ? orig_fn(dpy, surf) : EGL_TRUE;
 }
@@ -195,18 +186,16 @@ EGLBoolean hooked_mali_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
 }
 
 EGLBoolean hooked_eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface surf, const EGLint *rects, EGLint n_rects) {
+    PresentationScope scope;
     s_has_egl_or_vk.store(true, std::memory_order_relaxed);
-    if (should_pace_graphics_thread()) {
-        PresentationScope scope;
-        if (scope.should_pace()) {
-            static std::atomic<uint64_t> count { 0 };
-            uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (c <= 5 || c % 30 == 0) {
-                LOGD("eglSwapBuffersWithDamageKHR: count=%llu, tid=%d",
-                     static_cast<unsigned long long>(c), gettid());
-            }
-            FpsLimiterController::instance().pace_frame(false);
+    if (scope.should_pace() && should_pace_graphics_thread()) {
+        static std::atomic<uint64_t> count { 0 };
+        uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 30 == 0) {
+            LOGD("eglSwapBuffersWithDamageKHR: count=%llu, tid=%d",
+                 static_cast<unsigned long long>(c), gettid());
         }
+        FpsLimiterController::instance().pace_frame(false);
     }
     auto fn = s_orig_eglSwapBuffersWithDamageKHR_gpa.load(std::memory_order_acquire);
     if (!fn)
@@ -222,18 +211,16 @@ EGLBoolean hooked_eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface surf, c
 }
 
 EGLBoolean hooked_eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surf, const EGLint *rects, EGLint n_rects) {
+    PresentationScope scope;
     s_has_egl_or_vk.store(true, std::memory_order_relaxed);
-    if (should_pace_graphics_thread()) {
-        PresentationScope scope;
-        if (scope.should_pace()) {
-            static std::atomic<uint64_t> count { 0 };
-            uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (c <= 5 || c % 30 == 0) {
-                LOGD("eglSwapBuffersWithDamageEXT: count=%llu, tid=%d",
-                     static_cast<unsigned long long>(c), gettid());
-            }
-            FpsLimiterController::instance().pace_frame(false);
+    if (scope.should_pace() && should_pace_graphics_thread()) {
+        static std::atomic<uint64_t> count { 0 };
+        uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 30 == 0) {
+            LOGD("eglSwapBuffersWithDamageEXT: count=%llu, tid=%d",
+                 static_cast<unsigned long long>(c), gettid());
         }
+        FpsLimiterController::instance().pace_frame(false);
     }
     auto fn = s_orig_eglSwapBuffersWithDamageEXT_gpa.load(std::memory_order_acquire);
     if (!fn)
@@ -282,18 +269,16 @@ __eglMustCastToProperFunctionPointerType intercept_eglSwapBuffersWithDamageEXT(_
 }
 
 VkResult hooked_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
+    PresentationScope scope;
     s_has_egl_or_vk.store(true, std::memory_order_relaxed);
-    if (should_pace_graphics_thread()) {
-        PresentationScope scope;
-        if (scope.should_pace()) {
-            static std::atomic<uint64_t> count { 0 };
-            uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (c <= 5 || c % 30 == 0) {
-                LOGD("vkQueuePresentKHR: count=%llu, tid=%d",
-                     static_cast<unsigned long long>(c), gettid());
-            }
-            FpsLimiterController::instance().pace_frame(false);
+    if (scope.should_pace() && should_pace_graphics_thread()) {
+        static std::atomic<uint64_t> count { 0 };
+        uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 30 == 0) {
+            LOGD("vkQueuePresentKHR: count=%llu, tid=%d",
+                 static_cast<unsigned long long>(c), gettid());
         }
+        FpsLimiterController::instance().pace_frame(false);
     }
     auto fn = s_orig_vkQueuePresentKHR.load(std::memory_order_acquire);
     if (!fn)
