@@ -93,41 +93,6 @@
         "offset_y": 0,
         "template": "%fps% FPS"
       }
-    },
-    "com.YoStarEN.AzurLane": {
-      "fps_limit": {
-        "enabled": false,
-        "target_fps": 60
-      },
-      "affinity": {
-        "enabled": true,
-        "cores": "0-7"
-      },
-      "cpu_quota": {
-        "enabled": true,
-        "utilization_percent": 100,
-        "period_us": 100000
-      },
-      "overlay": {
-        "enabled": true,
-        "alignment": "top-left",
-        "font_size": "medium",
-        "colors": {
-          "text": "green",
-          "background": "black",
-          "border": "green",
-          "shadow": "black"
-        },
-        "opacity": {
-          "background": 60,
-          "border": 100,
-          "shadow": 50
-        },
-        "update_interval_ms": 500,
-        "offset_x": 0,
-        "offset_y": 0,
-        "template": "%fps% FPS (%frame_time% ms)"
-      }
     }
   }
 }

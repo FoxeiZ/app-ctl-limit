@@ -50,7 +50,8 @@ e:/dev/projects/app-ctl-limit/
 ├── project-config.json                  # NDK version and platform target configuration
 ├── java/                                # Java source for in-process UI components
 │   └── throttler/
-│       └── FpsOverlay.java              # DecorView HUD implementation
+│       ├── FpsOverlay.java              # DecorView HUD implementation
+│       └── ResolutionHook.java          # SurfaceView/TextureView & touch scaling helper
 ├── scripts/
 │   └── install_module.sh                # Root installation helper (Magisk / KernelSU / APatch)
 ├── template/                            # Magisk/KernelSU flashable module template
@@ -60,23 +61,31 @@ e:/dev/projects/app-ctl-limit/
 │   ├── post-fs-data.sh                  # Boot script for post-fs-data phase
 │   ├── service.sh                       # Late boot service script
 │   ├── sepolicy.rule                    # Custom SELinux policy rules
+│   ├── uninstall.sh                     # Cleanup script on module uninstall
 │   └── verify.sh                        # Installer integrity verification
 └── native/                              # Native C/C++ source code
     ├── CMakeLists.txt                   # CMake build configuration
     ├── zygisk.hpp                       # Zygisk API header (v4)
     ├── types.hpp                        # Core structs, IPC headers, subsystem configs
+    ├── ipc_io.hpp                       # Shared EINTR-safe socket read/write helpers
     ├── subsystem.hpp                    # IAppSubsystem and IRootSubsystem interfaces
-    ├── config.hpp / config.cpp          # ConfigManager (cJSON parsing, mtime cache, atomic save)
+    ├── config.hpp / config.cpp          # ConfigManager (cJSON parsing, stat cache, atomic save)
     ├── main.cpp                         # Zygisk module registration and companion entrypoint
     ├── app/                             # In-app controllers
     │   ├── app_manager.hpp / .cpp       # In-app subsystem lifecycle & IPC coordinator
+    │   ├── hook_registry.hpp / .cpp     # Centralized ShadowHook UNIQUE registry & Vulkan proc dispatcher
+    │   ├── jni_utils.hpp / .cpp         # Shared JNI thread auto-detach, local frame, and DEX helpers
     │   ├── affinity_controller.hpp / .cpp # sched_setaffinity CPU core pinning
-    │   ├── fps_limiter_controller.hpp / .cpp # Monotonic clock frame pacing logic
-    │   ├── fps_overlay_controller.hpp / .cpp # In-memory DEX loader and JNI bridge
-    │   ├── fps_overlay_dex.hpp          # Bytecode header generated from Java via build.py dex
+    │   ├── fps_limiter_controller.hpp / .cpp # Monotonic clock frame pacing & signal handler
+    │   ├── fps_overlay_controller.hpp / .cpp # In-memory DEX HUD loader and JNI bridge
+    │   ├── fps_overlay_dex.hpp          # Bytecode header generated from FpsOverlay.java
+    │   ├── gpu_spoof_controller.hpp / .cpp # OpenGL ES, Vulkan, and property spoofing hooks
+    │   ├── resolution_controller.hpp / .cpp # Buffer/viewport resolution scaling controller
+    │   ├── resolution_hook_dex.hpp      # Bytecode header generated from ResolutionHook.java
+    │   ├── texture_controller.hpp / .cpp # OpenGL ES texture downscaling and 16-bit conversion
     │   ├── hidden_api.hpp / .cpp        # ART hidden API exemptions via meta-reflection
     │   ├── template_formatter.hpp / .cpp # HUD string template substitution engine
-    │   └── graphics_hooks.hpp / .cpp    # ShadowHook interception of EGL & Vulkan
+    │   └── graphics_hooks.hpp / .cpp    # ShadowHook interception of EGL, Vulkan & Surface presentation
     ├── companion/                       # Root companion controllers (run as UID 0)
     │   ├── companion_manager.hpp / .cpp # Root daemon socket server and IPC dispatcher
     │   ├── cgroup_subsystem.hpp / .cpp  # Cgroup v2 (cpu.max) and v1 fallback manager
@@ -180,6 +189,6 @@ e:/dev/projects/app-ctl-limit/
 - System Server (`preServerSpecialize`) must always unload via `api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY)`.
 - The module must query the companion daemon for each app; if the package is not explicitly present in `config.json` with active throttling, it must immediately call `DLCLOSE_MODULE_LIBRARY` and exit.
 - Defaults in `config.json` provide fallback settings for configured apps only; they must never act as a wildcard for unlisted applications.
-- Graphics presentation hooks must only be installed in `postAppSpecialize` if `active_config_.fps_limit.enabled` is explicitly `true` for that target app.
+- Graphics presentation hooks must only be installed in `postAppSpecialize` if `fps_limit.enabled`, `overlay.enabled`, or `resolution.enabled` is explicitly `true` for that target app. Likewise, `gpu_spoof`, `resolution`, and `texture` controllers must only install their hooks when their respective subsystem is explicitly enabled.
 - Never call `DLCLOSE_MODULE_LIBRARY` after hooks have been placed in memory, as this will trigger SIGSEGV and device bootloops.
 - Multi-ABI Helper Libraries: When installing `libshadowhook_nothing.so`, both 64-bit (`arm64-v8a`) and 32-bit (`armeabi-v7a`) variants must be built and placed into `/system/lib64/` and `/system/lib/`, with `public.libraries.txt` updated.
