@@ -29,7 +29,14 @@ AppManager &AppManager::instance() {
 }
 
 AppManager::AppManager() {
-    subsystems_.push_back(std::make_unique<AffinityController>());
+    subsystems_ = {
+        &affinity_controller_,
+        &FpsLimiterController::instance(),
+        &FpsOverlayController::instance(),
+        &GpuSpoofController::instance(),
+        &ResolutionController::instance(),
+        &TextureController::instance(),
+    };
 }
 
 void AppManager::set_context(zygisk::Api *api, JNIEnv *env) {
@@ -138,14 +145,9 @@ bool AppManager::on_pre_specialize(const char *process_name) {
 
     LOGI("throttling enabled for target process: %s", process_name);
 
-    for (auto &sub : subsystems_) {
+    for (IAppSubsystem *sub : subsystems_) {
         sub->init(active_config_);
     }
-    FpsLimiterController::instance().init(active_config_);
-    FpsOverlayController::instance().init(active_config_);
-    GpuSpoofController::instance().init(active_config_);
-    ResolutionController::instance().init(active_config_);
-    TextureController::instance().init(active_config_);
 
     return true;
 }
@@ -157,14 +159,9 @@ void AppManager::on_post_specialize() {
     int pid = getpid();
     LOGI("running post_specialize for pid %d (%s)", pid, active_config_.package_name.c_str());
 
-    for (auto &sub : subsystems_) {
+    for (IAppSubsystem *sub : subsystems_) {
         sub->post_specialize();
     }
-    FpsLimiterController::instance().post_specialize();
-    FpsOverlayController::instance().post_specialize();
-    GpuSpoofController::instance().post_specialize();
-    ResolutionController::instance().post_specialize();
-    TextureController::instance().post_specialize();
 
     if (active_config_.fps_limit.enabled || active_config_.overlay.enabled || active_config_.resolution.enabled) {
         install_graphics_hooks();

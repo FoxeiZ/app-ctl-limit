@@ -4,7 +4,7 @@
 #include "../subsystem.hpp"
 #include "../types.hpp"
 #include "../zygisk.hpp"
-#include <memory>
+#include "affinity_controller.hpp"
 #include <vector>
 
 namespace throttler {
@@ -25,7 +25,8 @@ private:
     bool should_throttle_ = false;
     AppConfig active_config_;
 
-    std::vector<std::unique_ptr<IAppSubsystem>> subsystems_;
+    AffinityController affinity_controller_;
+    std::vector<IAppSubsystem *> subsystems_;
 
     bool query_companion_config(const char *process_name, int pid);
 };

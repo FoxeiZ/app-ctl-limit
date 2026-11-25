@@ -9,8 +9,6 @@
 #include <algorithm>
 #include <android/log.h>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <time.h>
 #include <unistd.h>
 
@@ -78,25 +76,6 @@ void FpsOverlayController::shutdown() {
     style_dirty_ = true;
 }
 
-void FpsOverlayController::set_enabled(bool enabled) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (enabled_.load(std::memory_order_acquire) == enabled)
-        return;
-    enabled_.store(enabled, std::memory_order_release);
-
-    if (!enabled && overlay_class_ && hide_mid_) {
-        JNIEnv *env = jni_utils::get_jni_env();
-        if (env) {
-            jobject act = jni_utils::get_foreground_activity(env);
-            if (act) {
-                env->CallStaticVoidMethod(overlay_class_, hide_mid_, act);
-                jni_utils::clear_if_exception(env, "FpsOverlay.hide");
-                env->DeleteLocalRef(act);
-            }
-        }
-    }
-}
-
 bool FpsOverlayController::load_dex_class_locked(JNIEnv *env) {
     if (dex_loaded_ && overlay_class_)
         return true;
@@ -152,25 +131,10 @@ void FpsOverlayController::apply_configuration_locked(JNIEnv *env, jobject activ
 }
 
 void FpsOverlayController::reload_config_if_needed_locked(JNIEnv *env) {
-    bool should_reload = consume_overlay_reload_flag() ||
-                         pending_reload_.exchange(false, std::memory_order_acq_rel);
-    if (!should_reload)
+    if (!consume_overlay_reload_flag())
         return;
 
-    uint32_t user_id = static_cast<uint32_t>(getuid()) / 100000U;
-    std::string cache_path = "/data/user/" + std::to_string(user_id) + "/" + package_name_ + "/cache/throttler_overlay.json";
-    std::ifstream ifs(cache_path);
-    if (!ifs.is_open()) {
-        cache_path = "/data/data/" + package_name_ + "/cache/throttler_overlay.json";
-        ifs.open(cache_path);
-    }
-    if (!ifs.is_open())
-        return;
-
-    std::stringstream buffer;
-    buffer << ifs.rdbuf();
-    std::string json_str = buffer.str();
-    cJSON *root = cJSON_Parse(json_str.c_str());
+    cJSON *root = jni_utils::read_app_cache_json(package_name_);
     if (!root)
         return;
 
@@ -262,8 +226,7 @@ static inline uint64_t get_time_ns() {
 }
 
 void FpsOverlayController::on_frame(double actual_fps, double frame_time_ms, uint32_t target_fps) {
-    bool needs_reload = has_overlay_reload_flag() || pending_reload_.load(std::memory_order_acquire);
-    if (!needs_reload) {
+    if (!has_overlay_reload_flag()) {
         if (!enabled_.load(std::memory_order_acquire))
             return;
         uint64_t next_ns = next_update_ns_.load(std::memory_order_acquire);

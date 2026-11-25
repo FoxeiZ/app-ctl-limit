@@ -143,9 +143,7 @@ void FpsLimiterController::pace_frame(bool is_fallback_surface) {
     int32_t pending = s_pending_fps.exchange(-1, std::memory_order_acq_rel);
     bool overlay_active = FpsOverlayController::instance().is_enabled();
     bool res_active = ResolutionController::instance().is_enabled();
-    bool has_pending = (pending >= 0) || has_overlay_reload_flag() || has_resolution_reload_flag() ||
-                       FpsOverlayController::instance().has_pending_reload() ||
-                       ResolutionController::instance().has_pending_reload();
+    bool has_pending = (pending >= 0) || has_overlay_reload_flag() || has_resolution_reload_flag();
 
     if (!enabled_.load(std::memory_order_acquire) && !has_pending && !overlay_active && !res_active)
         return;

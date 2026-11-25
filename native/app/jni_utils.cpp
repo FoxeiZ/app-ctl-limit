@@ -3,8 +3,11 @@
 #include <android/log.h>
 #include <atomic>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <pthread.h>
+#include <sstream>
+#include <unistd.h>
 
 #define TAG "ZygiskThrottlerJni"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
@@ -280,6 +283,26 @@ jobject get_foreground_activity(JNIEnv *env) {
     }
 
     return frame.pop_with(fallback_act);
+}
+
+cJSON *read_app_cache_json(const std::string &package_name) {
+    if (package_name.empty())
+        return nullptr;
+
+    uint32_t user_id = static_cast<uint32_t>(getuid()) / 100000U;
+    std::string cache_path = "/data/user/" + std::to_string(user_id) + "/" + package_name + "/cache/throttler_overlay.json";
+    std::ifstream ifs(cache_path);
+    if (!ifs.is_open()) {
+        cache_path = "/data/data/" + package_name + "/cache/throttler_overlay.json";
+        ifs.open(cache_path);
+    }
+    if (!ifs.is_open())
+        return nullptr;
+
+    std::stringstream buffer;
+    buffer << ifs.rdbuf();
+    std::string json_str = buffer.str();
+    return cJSON_Parse(json_str.c_str());
 }
 
 } // namespace throttler::jni_utils

@@ -16,8 +16,6 @@
 #include <android/native_window_jni.h>
 #include <cmath>
 #include <dlfcn.h>
-#include <fstream>
-#include <sstream>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_android.h>
@@ -668,10 +666,6 @@ void ResolutionController::on_native_window_acquired(ANativeWindow *window) {
     }
 }
 
-void ResolutionController::schedule_reload() {
-    reload_needed_.store(true, std::memory_order_release);
-}
-
 void ResolutionController::reload_config_from_file() {
     std::string pkg;
     {
@@ -679,21 +673,7 @@ void ResolutionController::reload_config_from_file() {
         pkg = package_name_;
     }
 
-    uint32_t user_id = static_cast<uint32_t>(getuid()) / 100000U;
-    std::string path = "/data/user/" + std::to_string(user_id) + "/" + pkg + "/cache/throttler_overlay.json";
-    std::ifstream f(path);
-    if (!f.is_open()) {
-        path = "/data/data/" + pkg + "/cache/throttler_overlay.json";
-        f.open(path);
-    }
-    if (!f.is_open())
-        return;
-
-    std::stringstream buffer;
-    buffer << f.rdbuf();
-    std::string content = buffer.str();
-
-    cJSON *root = cJSON_Parse(content.c_str());
+    cJSON *root = jni_utils::read_app_cache_json(pkg);
     if (!root)
         return;
 
@@ -791,7 +771,7 @@ void ResolutionController::apply_resolution_to_activity_locked(JNIEnv *env, jobj
 }
 
 void ResolutionController::on_frame() {
-    if (consume_resolution_reload_flag() || reload_needed_.exchange(false, std::memory_order_acq_rel)) {
+    if (consume_resolution_reload_flag()) {
         reload_config_from_file();
     }
     if (res_dirty_.exchange(false, std::memory_order_acq_rel)) {

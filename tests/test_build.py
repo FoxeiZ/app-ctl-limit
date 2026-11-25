@@ -78,6 +78,50 @@ class TestBuildScript(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 build.validate_package_integrity(mod)
 
+    def test_build_target_returns_library_or_binary_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.object(build, "BUILD_DIR", root / "build", create=True),
+                patch.object(build, "BUILD_DIR_NAME", "release", create=True),
+                patch.object(build, "BIN_OUTPUT_DIR", root / "bin", create=True),
+                patch.object(build, "LIB_OUTPUT_DIR", root / "lib", create=True),
+                patch.object(build, "config"),
+                patch.object(build, "exec_cmd"),
+            ):
+                exe_path = build.build_target("zctl", "arm64-v8a", "android-26", build_type="release")
+                so_path = build.build_target("shadowhook_nothing", "armeabi-v7a", "android-26", build_type="release")
+                self.assertEqual(exe_path, root / "bin" / "arm64-v8a" / "zctl")
+                self.assertEqual(so_path, root / "lib" / "armeabi-v7a" / "libshadowhook_nothing.so")
+
+    def test_flash_skip_raises_when_release_dir_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = Namespace(skip=True, device=None, root=None, reboot=False, force=False)
+            with (
+                patch.object(build, "RELEASE_DIR", Path(tmp), create=True),
+                patch.object(build, "BUILD_TYPE", "release"),
+                self.assertRaises(FileNotFoundError),
+            ):
+                build.flash(args)
+
+    def test_exec_adb_shell_escapes_single_quotes(self):
+        with patch.object(build, "exec_cmd") as mock_exec:
+            build.exec_adb_shell("echo 'hi'", device="SER1", root=True)
+            cmd = mock_exec.call_args.args[0]
+            self.assertEqual(cmd, ["adb", "-s", "SER1", "shell", "exec su -c 'echo '\"'\"'hi'\"'\"''"])
+
+    def test_dex_header_matches_source_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            java_src = Path(tmp) / "Demo.java"
+            header = Path(tmp) / "demo_dex.hpp"
+            java_src.write_text("class Demo {}\n", encoding="utf-8")
+            src_hash = build._file_sha256(java_src)
+            header.write_text(f"// auto-generated\n// source-sha256: {src_hash}\n", encoding="utf-8")
+            self.assertTrue(build._dex_header_matches_source(java_src, header))
+
+            java_src.write_text("class Demo { int x; }\n", encoding="utf-8")
+            self.assertFalse(build._dex_header_matches_source(java_src, header))
+
 
 if __name__ == "__main__":
     unittest.main()

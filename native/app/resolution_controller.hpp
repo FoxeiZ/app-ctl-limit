@@ -24,7 +24,6 @@ public:
     ResolutionConfig get_config() const;
     bool is_enabled() const { return enabled_.load(std::memory_order_acquire); }
     ResolutionMode get_mode() const { return atomic_mode_.load(std::memory_order_acquire); }
-    bool has_pending_reload() const { return reload_needed_.load(std::memory_order_acquire); }
 
     void on_native_window_acquired(ANativeWindow *window);
     void filter_surface_query(int32_t attribute, int32_t *value);
@@ -45,7 +44,6 @@ public:
     bool is_target_dimension(int32_t w, int32_t h) const;
     bool is_target_dimension_approx(int32_t w, int32_t h, int32_t tolerance = 2) const;
 
-    void schedule_reload();
     void on_frame();
 
 private:
@@ -63,7 +61,6 @@ private:
     bool hooks_installed_ = false;
 
     ANativeWindow *active_window_ = nullptr;
-    std::atomic<bool> reload_needed_ { false };
     std::atomic<bool> res_dirty_ { false };
     int32_t orig_w_ = 0;
     int32_t orig_h_ = 0;
