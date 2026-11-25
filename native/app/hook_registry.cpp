@@ -20,6 +20,7 @@ namespace {
 
 std::once_flag s_shadowhook_once;
 std::once_flag s_vk_ipa_once;
+std::once_flag s_egl_gpa_once;
 
 std::mutex s_hook_mutex;
 std::unordered_set<void *> s_hooked_addrs;
@@ -28,6 +29,10 @@ std::unordered_set<std::string> s_hooked_names;
 std::mutex s_vk_map_mutex;
 std::unordered_map<std::string, VkProcInterceptor> s_vk_interceptors;
 PFN_vkVoidFunction (*orig_vkGetInstanceProcAddr)(VkInstance, const char *) = nullptr;
+
+std::mutex s_egl_map_mutex;
+std::unordered_map<std::string, EglProcInterceptor> s_egl_interceptors;
+__eglMustCastToProperFunctionPointerType (*orig_eglGetProcAddress)(const char *) = nullptr;
 
 PFN_vkVoidFunction hooked_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     PFN_vkVoidFunction real_fn = orig_vkGetInstanceProcAddr ? orig_vkGetInstanceProcAddr(instance, pName) : nullptr;
@@ -40,6 +45,28 @@ PFN_vkVoidFunction hooked_vkGetInstanceProcAddr(VkInstance instance, const char 
         std::lock_guard<std::mutex> lock(s_vk_map_mutex);
         auto it = s_vk_interceptors.find(pName);
         if (it != s_vk_interceptors.end()) {
+            interceptor = it->second;
+        }
+    }
+
+    if (interceptor) {
+        return interceptor(real_fn);
+    }
+    return real_fn;
+}
+
+__eglMustCastToProperFunctionPointerType hooked_eglGetProcAddress(const char *procname) {
+    __eglMustCastToProperFunctionPointerType real_fn =
+        orig_eglGetProcAddress ? orig_eglGetProcAddress(procname) : nullptr;
+    if (!procname || !real_fn) {
+        return real_fn;
+    }
+
+    EglProcInterceptor interceptor = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(s_egl_map_mutex);
+        auto it = s_egl_interceptors.find(procname);
+        if (it != s_egl_interceptors.end()) {
             interceptor = it->second;
         }
     }
@@ -161,6 +188,24 @@ void HookRegistry::register_vk_instance_proc_interceptor(const char *proc_name, 
         s_vk_interceptors[proc_name] = interceptor;
     }
     ensure_vk_instance_proc_hooked();
+}
+
+void HookRegistry::ensure_egl_proc_hooked() {
+    std::call_once(s_egl_gpa_once, [this]() {
+        hook_symbol("libEGL.so", "eglGetProcAddress",
+                    reinterpret_cast<void *>(hooked_eglGetProcAddress),
+                    reinterpret_cast<void **>(&orig_eglGetProcAddress));
+    });
+}
+
+void HookRegistry::register_egl_proc_interceptor(const char *proc_name, EglProcInterceptor interceptor) {
+    if (!proc_name || !interceptor)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(s_egl_map_mutex);
+        s_egl_interceptors[proc_name] = interceptor;
+    }
+    ensure_egl_proc_hooked();
 }
 
 } // namespace throttler

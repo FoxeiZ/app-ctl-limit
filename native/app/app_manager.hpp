@@ -27,8 +27,7 @@ private:
 
     std::vector<std::unique_ptr<IAppSubsystem>> subsystems_;
 
-    bool query_companion_config(const char *process_name);
-    bool notify_companion_pid(int pid);
+    bool query_companion_config(const char *process_name, int pid);
 };
 
 } // namespace throttler

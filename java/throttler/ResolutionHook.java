@@ -14,6 +14,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.WeakHashMap;
@@ -21,19 +22,31 @@ import java.util.WeakHashMap;
 public class ResolutionHook {
     private static final String TAG = "ZygiskThrottlerResolution";
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
-    private static int sScaleRetryCount = 0;
 
     private static final class ActivityTouchState {
         Window.Callback originalCallback;
         Window.Callback proxyCallback;
-        volatile float scaleX = 1.0f;
-        volatile float scaleY = 1.0f;
-        volatile boolean enabled = false;
+        final Matrix touchMatrix = new Matrix();
+        int retryCount = 0;
+        float scaleX = 1.0f;
+        float scaleY = 1.0f;
+        boolean enabled = false;
+        boolean hasSurfaceTarget = false;
     }
 
     private static final WeakHashMap<Activity, ActivityTouchState> sTouchStates = new WeakHashMap<>();
 
+    private static ActivityTouchState getOrCreateTouchState(Activity activity) {
+        ActivityTouchState state = sTouchStates.get(activity);
+        if (state == null) {
+            state = new ActivityTouchState();
+            sTouchStates.put(activity, state);
+        }
+        return state;
+    }
+
     private static void installOrUpdateTouchHook(final Activity activity, final boolean enabled,
+                                                 final boolean hasSurfaceTarget,
                                                  final float scaleX, final float scaleY) {
         if (activity == null || activity.getWindow() == null) return;
 
@@ -41,15 +54,12 @@ public class ResolutionHook {
         final Window.Callback current = window.getCallback();
         if (current == null) return;
 
-        ActivityTouchState state = sTouchStates.get(activity);
-        if (state == null) {
-            state = new ActivityTouchState();
-            sTouchStates.put(activity, state);
-        }
-
+        ActivityTouchState state = getOrCreateTouchState(activity);
         state.scaleX = scaleX;
         state.scaleY = scaleY;
-        state.enabled = enabled && ((scaleX > 0.05f && scaleX < 0.99f) || (scaleY > 0.05f && scaleY < 0.99f));
+        state.hasSurfaceTarget = hasSurfaceTarget;
+        state.enabled = enabled && hasSurfaceTarget &&
+                        ((scaleX > 0.05f && scaleX < 0.99f) || (scaleY > 0.05f && scaleY < 0.99f));
 
         if (Proxy.isProxyClass(current.getClass()) && current == state.proxyCallback) {
             return;
@@ -67,12 +77,16 @@ public class ResolutionHook {
                     if (capturedState.enabled && ("dispatchTouchEvent".equals(name) || "dispatchGenericMotionEvent".equals(name))) {
                         if (args != null && args.length > 0 && args[0] instanceof MotionEvent) {
                             MotionEvent ev = (MotionEvent) args[0];
-                            Matrix m = new Matrix();
-                            m.setScale(capturedState.scaleX, capturedState.scaleY);
-                            ev.transform(m);
+                            capturedState.touchMatrix.setScale(capturedState.scaleX, capturedState.scaleY);
+                            ev.transform(capturedState.touchMatrix);
                         }
                     }
-                    return method.invoke(capturedState.originalCallback, args);
+                    try {
+                        return method.invoke(capturedState.originalCallback, args);
+                    } catch (InvocationTargetException e) {
+                        Throwable cause = e.getTargetException();
+                        throw (cause != null) ? cause : e;
+                    }
                 }
             }
         );
@@ -85,37 +99,39 @@ public class ResolutionHook {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             return;
         }
-        sScaleRetryCount = 0;
-        applyResolutionScaleInternal(activity, enabled, scale, fixedWidth, fixedHeight);
+        sHandler.post(() -> {
+            ActivityTouchState state = getOrCreateTouchState(activity);
+            state.retryCount = 0;
+            applyResolutionScaleOnMainThread(activity, state, enabled, scale, fixedWidth, fixedHeight);
+        });
     }
 
-    private static void applyResolutionScaleInternal(final Activity activity, final boolean enabled, final float scale,
-                                                     final int fixedWidth, final int fixedHeight) {
+    private static void applyResolutionScaleOnMainThread(final Activity activity, final ActivityTouchState state,
+                                                         final boolean enabled, final float scale,
+                                                         final int fixedWidth, final int fixedHeight) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             return;
         }
-        sHandler.post(() -> {
-            try {
-                if (activity.getWindow() == null) {
-                    return;
-                }
-                ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
-                if (decor == null) {
-                    return;
-                }
-
-                float[] computedScale = new float[]{ scale, scale };
-                int count = applyScaleToSurfaceViews(decor, enabled, scale, fixedWidth, fixedHeight, computedScale);
-                installOrUpdateTouchHook(activity, enabled, computedScale[0], computedScale[1]);
-                Log.i(TAG, "applyResolutionScale: found " + count + " target views (enabled=" + enabled + ", scaleX=" + computedScale[0] + ", scaleY=" + computedScale[1] + ", retry=" + sScaleRetryCount + ")");
-                if (count == 0 && enabled && sScaleRetryCount < 10) {
-                    sScaleRetryCount++;
-                    sHandler.postDelayed(() -> applyResolutionScaleInternal(activity, enabled, scale, fixedWidth, fixedHeight), 500);
-                }
-            } catch (Throwable t) {
-                Log.w(TAG, "failed to apply resolution scale", t);
+        try {
+            if (activity.getWindow() == null) {
+                return;
             }
-        });
+            ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
+            if (decor == null) {
+                return;
+            }
+
+            float[] computedScale = new float[]{ scale, scale };
+            int count = applyScaleToSurfaceViews(decor, enabled, scale, fixedWidth, fixedHeight, computedScale);
+            installOrUpdateTouchHook(activity, enabled, count > 0, computedScale[0], computedScale[1]);
+            Log.i(TAG, "applyResolutionScale: found " + count + " target views (enabled=" + enabled + ", scaleX=" + computedScale[0] + ", scaleY=" + computedScale[1] + ", retry=" + state.retryCount + ")");
+            if (count == 0 && enabled && state.retryCount < 10) {
+                state.retryCount++;
+                sHandler.postDelayed(() -> applyResolutionScaleOnMainThread(activity, state, enabled, scale, fixedWidth, fixedHeight), 500);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "failed to apply resolution scale", t);
+        }
     }
 
     private static int applyScaleToSurfaceViews(ViewGroup group, boolean enabled, float scale,
@@ -185,11 +201,11 @@ public class ResolutionHook {
                             outScaleXY[1] = 1.0f;
                         }
                         Log.i(TAG, "TextureView setDefaultBufferSize(" + targetW + ", " + targetH + ")");
+                        count++;
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "failed to update TextureView resolution", t);
                 }
-                count++;
             } else if (child instanceof ViewGroup) {
                 count += applyScaleToSurfaceViews((ViewGroup) child, enabled, scale, fixedWidth, fixedHeight, outScaleXY);
             }

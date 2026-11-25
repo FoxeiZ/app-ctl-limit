@@ -1,6 +1,7 @@
 #include "resolution_controller.hpp"
 #include "../config.hpp"
 #include "fps_limiter_controller.hpp"
+#include "hidden_api.hpp"
 #include "hook_registry.hpp"
 #include "jni_utils.hpp"
 #include "resolution_hook_dex.hpp"
@@ -36,6 +37,7 @@ using GetDimensionFn = int32_t (*)(ANativeWindow *);
 using WindowRefFn = void (*)(ANativeWindow *);
 using EglCreateWindowSurfaceFn = EGLSurface (*)(EGLDisplay, EGLConfig, EGLNativeWindowType, const EGLint *);
 using EglQuerySurfaceFn = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint *);
+using EglMakeCurrentFn = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
 using ANativeWindowFromSurfaceFn = ANativeWindow *(*)(JNIEnv *, jobject);
 using VkCreateAndroidSurfaceKHRFn = VkResult (*)(VkInstance, const VkAndroidSurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *);
 using SurfaceSetScalingModeFn = int (*)(void *, int);
@@ -72,23 +74,42 @@ EglCreateWindowSurfaceFn orig_mali_eglCreateWindowSurface = nullptr;
 EglQuerySurfaceFn orig_eglQuerySurface = nullptr;
 EglQuerySurfaceFn orig_adreno_eglQuerySurface = nullptr;
 EglQuerySurfaceFn orig_mali_eglQuerySurface = nullptr;
+EglMakeCurrentFn orig_eglMakeCurrent = nullptr;
 
 VkCreateAndroidSurfaceKHRFn orig_vkCreateAndroidSurfaceKHR = nullptr;
 
 GlViewportFn orig_glViewport = nullptr;
 GlScissorFn orig_glScissor = nullptr;
 GlBindFramebufferFn orig_glBindFramebuffer = nullptr;
-GlGetIntegervFn orig_glGetIntegerv = nullptr;
+std::atomic<GlGetIntegervFn> orig_glGetIntegerv { nullptr };
 
 GLint get_current_draw_fbo() {
     if (t_fbo_tracked) {
         return static_cast<GLint>(t_bound_draw_fbo);
     }
+    GlGetIntegervFn fn = orig_glGetIntegerv.load(std::memory_order_acquire);
+    if (!fn) {
+        void *gles = dlopen("libGLESv2.so", RTLD_NOW | RTLD_NOLOAD);
+        if (gles) {
+            fn = reinterpret_cast<GlGetIntegervFn>(dlsym(gles, "glGetIntegerv"));
+            dlclose(gles);
+            if (fn) {
+                orig_glGetIntegerv.store(fn, std::memory_order_release);
+            }
+        }
+    }
     GLint current_fbo = 0;
-    if (orig_glGetIntegerv) {
-        orig_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &current_fbo);
+    if (fn) {
+        fn(GL_FRAMEBUFFER_BINDING, &current_fbo);
     }
     return current_fbo;
+}
+
+EGLBoolean hooked_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
+    // invalidate cached thread-local FBO tracking when EGLContext changes on this thread
+    t_fbo_tracked = false;
+    t_bound_draw_fbo = 0;
+    return orig_eglMakeCurrent ? orig_eglMakeCurrent(dpy, draw, read, ctx) : EGL_TRUE;
 }
 
 void hooked_glBindFramebuffer(GLenum target, GLuint framebuffer) {
@@ -128,13 +149,15 @@ int32_t handle_setBuffersGeometry(ANativeWindow *window, int32_t width, int32_t 
             return orig_fn ? orig_fn(window, width, height, format) : 0;
         }
 
-        // update original dimensions if incoming width is larger
+        // update original dimensions on larger surfaces or portrait/landscape orientation flips
         int32_t current_orig_w = ResolutionController::instance().get_orig_width();
         int32_t current_orig_h = ResolutionController::instance().get_orig_height();
-        if (width > current_orig_w) {
+        bool orientation_changed = (current_orig_w > 0 && current_orig_h > 0) &&
+                                   ((width > height) != (current_orig_w > current_orig_h));
+        if (current_orig_w == 0 || width > current_orig_w || height > current_orig_h || orientation_changed) {
             ResolutionController::instance().record_max_dimensions(width, height);
-            current_orig_w = width;
-            current_orig_h = height;
+            current_orig_w = ResolutionController::instance().get_orig_width();
+            current_orig_h = ResolutionController::instance().get_orig_height();
         }
 
         int32_t base_w = current_orig_w > 0 ? current_orig_w : width;
@@ -283,17 +306,18 @@ VkResult hooked_vkCreateAndroidSurfaceKHR(VkInstance instance, const VkAndroidSu
 }
 
 void hooked_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
-    ResolutionConfig cfg = ResolutionController::instance().get_config();
-    if (cfg.enabled && cfg.mode == ResolutionMode::VIEWPORT) {
+    auto &ctrl = ResolutionController::instance();
+    if (ctrl.is_enabled() && ctrl.get_mode() == ResolutionMode::VIEWPORT) {
         if (get_current_draw_fbo() == 0) {
-            int32_t active_w = ResolutionController::instance().get_active_width();
-            int32_t active_h = ResolutionController::instance().get_active_height();
-            int32_t orig_w = ResolutionController::instance().get_orig_width();
-            int32_t orig_h = ResolutionController::instance().get_orig_height();
+            int32_t active_w = ctrl.get_active_width();
+            int32_t active_h = ctrl.get_active_height();
+            int32_t orig_w = ctrl.get_orig_width();
+            int32_t orig_h = ctrl.get_orig_height();
 
-            if (active_w > 0 && active_h > 0 && (width > active_w || height > active_h)) {
-                float sx = static_cast<float>(active_w) / static_cast<float>(orig_w > 0 ? orig_w : width);
-                float sy = static_cast<float>(active_h) / static_cast<float>(orig_h > 0 ? orig_h : height);
+            if (active_w > 0 && active_h > 0 &&
+                (x + width > active_w || y + height > active_h)) {
+                float sx = static_cast<float>(active_w) / static_cast<float>(orig_w > 0 ? orig_w : (x + width));
+                float sy = static_cast<float>(active_h) / static_cast<float>(orig_h > 0 ? orig_h : (y + height));
                 GLint nx = static_cast<GLint>(x * sx);
                 GLint ny = static_cast<GLint>(y * sy);
                 GLsizei nw = static_cast<GLsizei>(width * sx);
@@ -318,17 +342,18 @@ void hooked_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
 }
 
 void hooked_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
-    ResolutionConfig cfg = ResolutionController::instance().get_config();
-    if (cfg.enabled && cfg.mode == ResolutionMode::VIEWPORT) {
+    auto &ctrl = ResolutionController::instance();
+    if (ctrl.is_enabled() && ctrl.get_mode() == ResolutionMode::VIEWPORT) {
         if (get_current_draw_fbo() == 0) {
-            int32_t active_w = ResolutionController::instance().get_active_width();
-            int32_t active_h = ResolutionController::instance().get_active_height();
-            int32_t orig_w = ResolutionController::instance().get_orig_width();
-            int32_t orig_h = ResolutionController::instance().get_orig_height();
+            int32_t active_w = ctrl.get_active_width();
+            int32_t active_h = ctrl.get_active_height();
+            int32_t orig_w = ctrl.get_orig_width();
+            int32_t orig_h = ctrl.get_orig_height();
 
-            if (active_w > 0 && active_h > 0 && (width > active_w || height > active_h)) {
-                float sx = static_cast<float>(active_w) / static_cast<float>(orig_w > 0 ? orig_w : width);
-                float sy = static_cast<float>(active_h) / static_cast<float>(orig_h > 0 ? orig_h : height);
+            if (active_w > 0 && active_h > 0 &&
+                (x + width > active_w || y + height > active_h)) {
+                float sx = static_cast<float>(active_w) / static_cast<float>(orig_w > 0 ? orig_w : (x + width));
+                float sy = static_cast<float>(active_h) / static_cast<float>(orig_h > 0 ? orig_h : (y + height));
                 GLint nx = static_cast<GLint>(x * sx);
                 GLint ny = static_cast<GLint>(y * sy);
                 GLsizei nw = static_cast<GLsizei>(width * sx);
@@ -397,9 +422,10 @@ BbqCtorFn orig_bbq_ctor_c1 = nullptr;
 BbqCtorFn orig_bbq_ctor_c2 = nullptr;
 
 void hooked_bbq_ctor_c1(void *this_ptr, const void *name, bool updateDestinationFrame) {
-    ResolutionConfig cfg = ResolutionController::instance().get_config();
-    bool should_update = cfg.enabled ? true : updateDestinationFrame;
-    LOGI("BLASTBufferQueue C1 ctor: this=%p, updateDestinationFrame=%d -> %d",
+    auto &ctrl = ResolutionController::instance();
+    bool mutates_buffers = ctrl.is_enabled() && ctrl.get_mode() != ResolutionMode::VIEWPORT;
+    bool should_update = mutates_buffers ? true : updateDestinationFrame;
+    LOGD("BLASTBufferQueue C1 ctor: this=%p, updateDestinationFrame=%d -> %d",
          this_ptr, updateDestinationFrame ? 1 : 0, should_update ? 1 : 0);
     if (orig_bbq_ctor_c1) {
         orig_bbq_ctor_c1(this_ptr, name, should_update);
@@ -407,9 +433,10 @@ void hooked_bbq_ctor_c1(void *this_ptr, const void *name, bool updateDestination
 }
 
 void hooked_bbq_ctor_c2(void *this_ptr, const void *name, bool updateDestinationFrame) {
-    ResolutionConfig cfg = ResolutionController::instance().get_config();
-    bool should_update = cfg.enabled ? true : updateDestinationFrame;
-    LOGI("BLASTBufferQueue C2 ctor: this=%p, updateDestinationFrame=%d -> %d",
+    auto &ctrl = ResolutionController::instance();
+    bool mutates_buffers = ctrl.is_enabled() && ctrl.get_mode() != ResolutionMode::VIEWPORT;
+    bool should_update = mutates_buffers ? true : updateDestinationFrame;
+    LOGD("BLASTBufferQueue C2 ctor: this=%p, updateDestinationFrame=%d -> %d",
          this_ptr, updateDestinationFrame ? 1 : 0, should_update ? 1 : 0);
     if (orig_bbq_ctor_c2) {
         orig_bbq_ctor_c2(this_ptr, name, should_update);
@@ -436,11 +463,20 @@ ResolutionController &ResolutionController::instance() {
     return ctrl;
 }
 
+void ResolutionController::sync_atomics_locked() {
+    enabled_.store(config_.enabled, std::memory_order_release);
+    atomic_mode_.store(config_.mode, std::memory_order_release);
+    atomic_orig_w_.store(orig_w_, std::memory_order_release);
+    atomic_orig_h_.store(orig_h_, std::memory_order_release);
+    atomic_scaled_w_.store(scaled_w_, std::memory_order_release);
+    atomic_scaled_h_.store(scaled_h_, std::memory_order_release);
+}
+
 bool ResolutionController::init(const AppConfig &config) {
     std::lock_guard<std::mutex> lock(mutex_);
     config_ = config.resolution;
-    enabled_.store(config_.enabled, std::memory_order_release);
     package_name_ = config.package_name;
+    sync_atomics_locked();
     return true;
 }
 
@@ -449,14 +485,21 @@ ResolutionConfig ResolutionController::get_config() const {
     return config_;
 }
 
-ResolutionMode ResolutionController::get_mode() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return config_.mode;
+static bool is_main_surface_dimension(int32_t queried, int32_t orig_dim, int32_t scaled_dim) {
+    if (orig_dim <= 0)
+        return true;
+    // do not spoof small offscreen Pbuffers or secondary UI windows with the main display size
+    if (scaled_dim > 0 && std::abs(queried - scaled_dim) <= 4)
+        return true;
+    return queried >= (orig_dim / 2);
 }
 
 int32_t ResolutionController::get_scaled_width_locked(int32_t base_width) const {
     if (!config_.enabled)
         return base_width;
+    if (base_width > 0 && !is_main_surface_dimension(base_width, orig_w_, scaled_w_)) {
+        return base_width;
+    }
     if (config_.fixed_width > 0)
         return config_.fixed_width;
     int32_t base = (orig_w_ > 0) ? orig_w_ : base_width;
@@ -469,6 +512,9 @@ int32_t ResolutionController::get_scaled_width_locked(int32_t base_width) const 
 int32_t ResolutionController::get_scaled_height_locked(int32_t base_height) const {
     if (!config_.enabled)
         return base_height;
+    if (base_height > 0 && !is_main_surface_dimension(base_height, orig_h_, scaled_h_)) {
+        return base_height;
+    }
     if (config_.fixed_height > 0)
         return config_.fixed_height;
     int32_t base = (orig_h_ > 0) ? orig_h_ : base_height;
@@ -488,16 +534,6 @@ int32_t ResolutionController::get_scaled_height(int32_t base_height) const {
     return get_scaled_height_locked(base_height);
 }
 
-int32_t ResolutionController::get_orig_width() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return orig_w_;
-}
-
-int32_t ResolutionController::get_orig_height() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return orig_h_;
-}
-
 void ResolutionController::record_max_dimensions(int32_t w, int32_t h) {
     if (w <= 0 || h <= 0)
         return;
@@ -505,19 +541,26 @@ void ResolutionController::record_max_dimensions(int32_t w, int32_t h) {
     if (orig_w_ == 0 || orig_h_ == 0) {
         orig_w_ = w;
         orig_h_ = h;
+        sync_atomics_locked();
         return;
     }
-    // reset base pair on portrait/landscape orientation flip instead of merging into a square
+    // reset base pair on genuine portrait/landscape flip, ignoring tiny secondary surfaces
     bool prev_landscape = (orig_w_ > orig_h_);
     bool next_landscape = (w > h);
     if (prev_landscape != next_landscape) {
-        orig_w_ = w;
-        orig_h_ = h;
+        int32_t prev_major = std::max(orig_w_, orig_h_);
+        int32_t next_major = std::max(w, h);
+        if (next_major >= (prev_major / 2)) {
+            orig_w_ = w;
+            orig_h_ = h;
+            sync_atomics_locked();
+        }
         return;
     }
     if (w >= orig_w_ && h >= orig_h_) {
         orig_w_ = w;
         orig_h_ = h;
+        sync_atomics_locked();
     }
 }
 
@@ -525,16 +568,7 @@ void ResolutionController::set_active_dimensions(int32_t w, int32_t h) {
     std::lock_guard<std::mutex> lock(mutex_);
     scaled_w_ = w;
     scaled_h_ = h;
-}
-
-int32_t ResolutionController::get_active_width() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return scaled_w_ > 0 ? scaled_w_ : orig_w_;
-}
-
-int32_t ResolutionController::get_active_height() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return scaled_h_ > 0 ? scaled_h_ : orig_h_;
+    sync_atomics_locked();
 }
 
 bool ResolutionController::is_target_dimension(int32_t w, int32_t h) const {
@@ -614,7 +648,7 @@ void ResolutionController::on_native_window_acquired(ANativeWindow *window) {
                  window, orig_w_, orig_h_, format_);
         }
 
-        if (config_.enabled && (config_.mode == ResolutionMode::AUTO || config_.mode == ResolutionMode::BUFFER) && (orig_w_ > 0 || query_w > 0)) {
+        if (config_.enabled && (orig_w_ > 0 || query_w > 0)) {
             int32_t base_w = (orig_w_ > 0) ? orig_w_ : query_w;
             int32_t base_h = (orig_h_ > 0) ? orig_h_ : query_h;
             target_w = get_scaled_width_locked(base_w);
@@ -622,8 +656,11 @@ void ResolutionController::on_native_window_acquired(ANativeWindow *window) {
             scaled_w_ = target_w;
             scaled_h_ = target_h;
             apply_fmt = format_;
-            should_apply = true;
+            if (config_.mode == ResolutionMode::AUTO || config_.mode == ResolutionMode::BUFFER) {
+                should_apply = true;
+            }
         }
+        sync_atomics_locked();
     }
 
     if (should_apply) {
@@ -693,19 +730,22 @@ void ResolutionController::reload_config_from_file() {
         LOGI("live reloaded resolution config: enabled=%d, scale=%.2f, fixed=%dx%d, mode=%d",
              config_.enabled ? 1 : 0, config_.scale, config_.fixed_width, config_.fixed_height, static_cast<int>(config_.mode));
 
-        if (hooks_installed_) {
+        if (hooks_installed_ && config_.mode != ResolutionMode::VIEWPORT) {
             res_dirty_.store(true, std::memory_order_release);
         }
 
-        if (active_window_ && orig_w_ > 0 && orig_h_ > 0) {
+        if (orig_w_ > 0 && orig_h_ > 0) {
             target_w = get_scaled_width_locked(orig_w_);
             target_h = get_scaled_height_locked(orig_h_);
             scaled_w_ = target_w;
             scaled_h_ = target_h;
             apply_fmt = format_;
-            acquire_window_ref(active_window_);
-            win_to_update = active_window_;
+            if (active_window_ && config_.mode != ResolutionMode::VIEWPORT) {
+                acquire_window_ref(active_window_);
+                win_to_update = active_window_;
+            }
         }
+        sync_atomics_locked();
     }
     cJSON_Delete(root);
 
@@ -719,6 +759,7 @@ bool ResolutionController::load_dex_class_locked(JNIEnv *env) {
     if (dex_loaded_ && hook_class_)
         return true;
 
+    exempt_hidden_apis(env);
     jclass cls = jni_utils::load_in_memory_dex_class(
         env, g_resolution_hook_dex, sizeof(g_resolution_hook_dex), "throttler.ResolutionHook");
     if (!cls)
@@ -758,6 +799,8 @@ void ResolutionController::on_frame() {
         if (!env)
             return;
         std::lock_guard<std::mutex> lock(mutex_);
+        if (config_.mode == ResolutionMode::VIEWPORT)
+            return;
         if (load_dex_class_locked(env)) {
             jobject act = jni_utils::get_foreground_activity(env);
             if (act) {
@@ -789,6 +832,7 @@ void ResolutionController::install_hooks() {
         orig_nw_getFormat = reinterpret_cast<GetDimensionFn>(dlsym(nw_handle, "ANativeWindow_getFormat"));
         orig_nw_setBuffersGeometry = reinterpret_cast<SetBuffersGeometryFn>(dlsym(nw_handle, "ANativeWindow_setBuffersGeometry"));
         orig_nw_fromSurface = reinterpret_cast<ANativeWindowFromSurfaceFn>(dlsym(nw_handle, "ANativeWindow_fromSurface"));
+        dlclose(nw_handle);
     }
 
     void *android_handle = dlopen("libandroid.so", RTLD_NOW | RTLD_NOLOAD);
@@ -804,11 +848,16 @@ void ResolutionController::install_hooks() {
         orig_android_getFormat = reinterpret_cast<GetDimensionFn>(dlsym(android_handle, "ANativeWindow_getFormat"));
         orig_android_setBuffersGeometry = reinterpret_cast<SetBuffersGeometryFn>(dlsym(android_handle, "ANativeWindow_setBuffersGeometry"));
         orig_android_fromSurface = reinterpret_cast<ANativeWindowFromSurfaceFn>(dlsym(android_handle, "ANativeWindow_fromSurface"));
+        dlclose(android_handle);
     }
 
     void *gles_handle = dlopen("libGLESv2.so", RTLD_NOW | RTLD_NOLOAD);
     if (gles_handle) {
-        orig_glGetIntegerv = reinterpret_cast<GlGetIntegervFn>(dlsym(gles_handle, "glGetIntegerv"));
+        auto fn = reinterpret_cast<GlGetIntegervFn>(dlsym(gles_handle, "glGetIntegerv"));
+        if (fn) {
+            orig_glGetIntegerv.store(fn, std::memory_order_release);
+        }
+        dlclose(gles_handle);
     }
 
     void *gui_handle = dlopen("libgui.so", RTLD_NOW | RTLD_NOLOAD);
@@ -817,6 +866,7 @@ void ResolutionController::install_hooks() {
     if (gui_handle) {
         s_surface_setScalingMode = reinterpret_cast<SurfaceSetScalingModeFn>(
             dlsym(gui_handle, "_ZN7android7Surface14setScalingModeEi"));
+        dlclose(gui_handle);
         LOGI("resolved Surface::setScalingMode: %p", s_surface_setScalingMode);
     }
 
@@ -902,6 +952,10 @@ void ResolutionController::install_hooks() {
                     reinterpret_cast<void *>(hooked_eglQuerySurface),
                     reinterpret_cast<void **>(&orig_eglQuerySurface));
 
+    reg.hook_symbol("libEGL.so", "eglMakeCurrent",
+                    reinterpret_cast<void *>(hooked_eglMakeCurrent),
+                    reinterpret_cast<void **>(&orig_eglMakeCurrent));
+
     reg.hook_symbol("libEGL_adreno.so", "eglCreateWindowSurface",
                     reinterpret_cast<void *>(hooked_adreno_eglCreateWindowSurface),
                     reinterpret_cast<void **>(&orig_adreno_eglCreateWindowSurface));
@@ -928,7 +982,9 @@ void ResolutionController::post_specialize() {
         return;
     }
     install_hooks();
-    res_dirty_.store(true, std::memory_order_release);
+    if (config_.mode != ResolutionMode::VIEWPORT) {
+        res_dirty_.store(true, std::memory_order_release);
+    }
 }
 
 void ResolutionController::shutdown() {

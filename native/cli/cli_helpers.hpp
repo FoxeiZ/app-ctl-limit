@@ -88,7 +88,7 @@ int with_query_config(const ParsedArgs &args, ViewerFn &&viewer) {
             app = found.value();
         } else {
             app = mgr.get_defaults();
-            std::cout << "package '" << target_label << "' is not configured (showing defaults)\n";
+            std::cerr << "package '" << target_label << "' is not configured (showing defaults)\n";
         }
     } else {
         app = mgr.get_defaults();

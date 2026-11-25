@@ -2,6 +2,7 @@
 #include "thirdparty/cJSON/cJSON.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -113,7 +114,7 @@ int count_mask_cores(uint64_t mask) {
         count += (mask & 1);
         mask >>= 1;
     }
-    return count > 0 ? count : 4;
+    return count;
 }
 
 int get_effective_core_count(const AffinityConfig &affinity) {
@@ -215,7 +216,7 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
         cJSON *en = cJSON_GetObjectItem(fps, "enabled");
         cfg.fps_limit.enabled = en ? cJSON_IsTrue(en) : defaults.fps_limit.enabled;
         cJSON *val = cJSON_GetObjectItem(fps, "target_fps");
-        int parsed_fps = val ? val->valueint : static_cast<int>(defaults.fps_limit.target_fps);
+        int parsed_fps = (val && cJSON_IsNumber(val)) ? val->valueint : static_cast<int>(defaults.fps_limit.target_fps);
         cfg.fps_limit.target_fps = static_cast<uint32_t>(std::max(1, parsed_fps));
     } else {
         cfg.fps_limit = defaults.fps_limit;
@@ -243,10 +244,10 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
         cJSON *en = cJSON_GetObjectItem(quota, "enabled");
         cfg.cpu_quota.enabled = en ? cJSON_IsTrue(en) : defaults.cpu_quota.enabled;
         cJSON *util = cJSON_GetObjectItem(quota, "utilization_percent");
-        int parsed_util = util ? util->valueint : static_cast<int>(defaults.cpu_quota.utilization_percent);
+        int parsed_util = (util && cJSON_IsNumber(util)) ? util->valueint : static_cast<int>(defaults.cpu_quota.utilization_percent);
         cfg.cpu_quota.utilization_percent = static_cast<uint32_t>(std::clamp(parsed_util, 1, 100));
         cJSON *period = cJSON_GetObjectItem(quota, "period_us");
-        int parsed_period = period ? period->valueint : static_cast<int>(defaults.cpu_quota.period_us);
+        int parsed_period = (period && cJSON_IsNumber(period)) ? period->valueint : static_cast<int>(defaults.cpu_quota.period_us);
         cfg.cpu_quota.period_us = static_cast<uint32_t>(std::max(1000, parsed_period));
     } else {
         cfg.cpu_quota = defaults.cpu_quota;
@@ -287,11 +288,11 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
         cJSON *opacity = cJSON_GetObjectItem(ov, "opacity");
         if (opacity) {
             cJSON *bg_op = cJSON_GetObjectItem(opacity, "background");
-            cfg.overlay.bg_opacity = bg_op ? static_cast<uint8_t>(std::clamp(bg_op->valueint, 0, 100)) : defaults.overlay.bg_opacity;
+            cfg.overlay.bg_opacity = (bg_op && cJSON_IsNumber(bg_op)) ? static_cast<uint8_t>(std::clamp(bg_op->valueint, 0, 100)) : defaults.overlay.bg_opacity;
             cJSON *bd_op = cJSON_GetObjectItem(opacity, "border");
-            cfg.overlay.border_opacity = bd_op ? static_cast<uint8_t>(std::clamp(bd_op->valueint, 0, 100)) : defaults.overlay.border_opacity;
+            cfg.overlay.border_opacity = (bd_op && cJSON_IsNumber(bd_op)) ? static_cast<uint8_t>(std::clamp(bd_op->valueint, 0, 100)) : defaults.overlay.border_opacity;
             cJSON *sh_op = cJSON_GetObjectItem(opacity, "shadow");
-            cfg.overlay.shadow_opacity = sh_op ? static_cast<uint8_t>(std::clamp(sh_op->valueint, 0, 100)) : defaults.overlay.shadow_opacity;
+            cfg.overlay.shadow_opacity = (sh_op && cJSON_IsNumber(sh_op)) ? static_cast<uint8_t>(std::clamp(sh_op->valueint, 0, 100)) : defaults.overlay.shadow_opacity;
         } else {
             cfg.overlay.bg_opacity = defaults.overlay.bg_opacity;
             cfg.overlay.border_opacity = defaults.overlay.border_opacity;
@@ -299,13 +300,13 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
         }
 
         cJSON *up = cJSON_GetObjectItem(ov, "update_interval_ms");
-        cfg.overlay.update_interval_ms = up ? std::max(100, up->valueint) : defaults.overlay.update_interval_ms;
+        cfg.overlay.update_interval_ms = (up && cJSON_IsNumber(up)) ? static_cast<uint32_t>(std::max(100, up->valueint)) : defaults.overlay.update_interval_ms;
 
         cJSON *ox = cJSON_GetObjectItem(ov, "offset_x");
-        cfg.overlay.offset_x = ox ? ox->valueint : defaults.overlay.offset_x;
+        cfg.overlay.offset_x = (ox && cJSON_IsNumber(ox)) ? ox->valueint : defaults.overlay.offset_x;
 
         cJSON *oy = cJSON_GetObjectItem(ov, "offset_y");
-        cfg.overlay.offset_y = oy ? oy->valueint : defaults.overlay.offset_y;
+        cfg.overlay.offset_y = (oy && cJSON_IsNumber(oy)) ? oy->valueint : defaults.overlay.offset_y;
 
         cJSON *tmpl = cJSON_GetObjectItem(ov, "template");
         if (tmpl && tmpl->valuestring) {
@@ -321,14 +322,15 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
     cJSON *gpu = cJSON_GetObjectItem(item, "gpu_spoof");
     if (gpu) {
         cJSON *en = cJSON_GetObjectItem(gpu, "enabled");
-        cfg.gpu_spoof.enabled = en ? cJSON_IsTrue(en) : defaults.gpu_spoof.enabled;
+        bool desired_enabled = en ? cJSON_IsTrue(en) : defaults.gpu_spoof.enabled;
 
         cJSON *preset = cJSON_GetObjectItem(gpu, "preset");
         bool preset_applied = false;
         if (preset && preset->valuestring) {
             preset_applied = get_gpu_preset(preset->valuestring, cfg.gpu_spoof);
-            if (en) cfg.gpu_spoof.enabled = cJSON_IsTrue(en);
         }
+        // preserve explicit or inherited enabled state instead of letting preset silently flip it on
+        cfg.gpu_spoof.enabled = desired_enabled;
 
         cJSON *vendor = cJSON_GetObjectItem(gpu, "vendor");
         if (vendor && vendor->valuestring) {
@@ -381,11 +383,12 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
         cJSON *en = cJSON_GetObjectItem(res, "enabled");
         cfg.resolution.enabled = en ? cJSON_IsTrue(en) : defaults.resolution.enabled;
         cJSON *scale = cJSON_GetObjectItem(res, "scale");
-        cfg.resolution.scale = scale ? static_cast<float>(scale->valuedouble) : defaults.resolution.scale;
+        float parsed_scale = (scale && cJSON_IsNumber(scale)) ? static_cast<float>(scale->valuedouble) : defaults.resolution.scale;
+        cfg.resolution.scale = std::clamp(parsed_scale, 0.05f, 1.0f);
         cJSON *fw = cJSON_GetObjectItem(res, "fixed_width");
-        cfg.resolution.fixed_width = fw ? fw->valueint : defaults.resolution.fixed_width;
+        cfg.resolution.fixed_width = (fw && cJSON_IsNumber(fw)) ? std::max(0, fw->valueint) : defaults.resolution.fixed_width;
         cJSON *fh = cJSON_GetObjectItem(res, "fixed_height");
-        cfg.resolution.fixed_height = fh ? fh->valueint : defaults.resolution.fixed_height;
+        cfg.resolution.fixed_height = (fh && cJSON_IsNumber(fh)) ? std::max(0, fh->valueint) : defaults.resolution.fixed_height;
         cJSON *mode = cJSON_GetObjectItem(res, "mode");
         cfg.resolution.mode = (mode && mode->valuestring) ? str_to_resolution_mode(mode->valuestring) : defaults.resolution.mode;
     } else {
@@ -398,9 +401,11 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
         cJSON *en = cJSON_GetObjectItem(tex, "enabled");
         cfg.texture.enabled = en ? cJSON_IsTrue(en) : defaults.texture.enabled;
         cJSON *ds = cJSON_GetObjectItem(tex, "downscale_factor");
-        cfg.texture.downscale_factor = ds ? static_cast<uint8_t>(ds->valueint) : defaults.texture.downscale_factor;
+        int parsed_ds = (ds && cJSON_IsNumber(ds)) ? ds->valueint : static_cast<int>(defaults.texture.downscale_factor);
+        cfg.texture.downscale_factor = static_cast<uint8_t>(std::clamp(parsed_ds, 1, 16));
         cJSON *max_dim = cJSON_GetObjectItem(tex, "max_dimension");
-        cfg.texture.max_dimension = max_dim ? static_cast<uint32_t>(max_dim->valueint) : defaults.texture.max_dimension;
+        int parsed_max = (max_dim && cJSON_IsNumber(max_dim)) ? max_dim->valueint : static_cast<int>(defaults.texture.max_dimension);
+        cfg.texture.max_dimension = static_cast<uint32_t>(std::max(0, parsed_max));
         cJSON *f16 = cJSON_GetObjectItem(tex, "force_16bit");
         cfg.texture.force_16bit = f16 ? cJSON_IsTrue(f16) : defaults.texture.force_16bit;
     } else {
@@ -411,10 +416,11 @@ static void parse_subsystems(cJSON *item, AppConfig &cfg, const AppConfig &defau
 bool get_gpu_preset(const char *preset_name, GpuSpoofConfig &out_cfg) {
     if (!preset_name) return false;
     std::string name = preset_name;
-    std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
     if (name == "adreno-750" || name == "adreno750" || name == "sd8gen3") {
         out_cfg.enabled = true;
+        out_cfg.extensions[0] = '\0';
         strlcpy(out_cfg.vendor, "Qualcomm", sizeof(out_cfg.vendor));
         strlcpy(out_cfg.renderer, "Adreno (TM) 750", sizeof(out_cfg.renderer));
         strlcpy(out_cfg.version, "OpenGL ES 3.2 V@0615.0", sizeof(out_cfg.version));
@@ -424,6 +430,7 @@ bool get_gpu_preset(const char *preset_name, GpuSpoofConfig &out_cfg) {
     }
     if (name == "mali-g715" || name == "malig715" || name == "dimensity9200") {
         out_cfg.enabled = true;
+        out_cfg.extensions[0] = '\0';
         strlcpy(out_cfg.vendor, "ARM", sizeof(out_cfg.vendor));
         strlcpy(out_cfg.renderer, "Mali-G715 Immortalis MC11", sizeof(out_cfg.renderer));
         strlcpy(out_cfg.version, "OpenGL ES 3.2 v1.r38p0", sizeof(out_cfg.version));
@@ -433,6 +440,7 @@ bool get_gpu_preset(const char *preset_name, GpuSpoofConfig &out_cfg) {
     }
     if (name == "apple-a16" || name == "applea16" || name == "iphone14pro") {
         out_cfg.enabled = true;
+        out_cfg.extensions[0] = '\0';
         strlcpy(out_cfg.vendor, "Apple", sizeof(out_cfg.vendor));
         strlcpy(out_cfg.renderer, "Apple A16 GPU", sizeof(out_cfg.renderer));
         strlcpy(out_cfg.version, "OpenGL ES 3.0", sizeof(out_cfg.version));
@@ -442,6 +450,7 @@ bool get_gpu_preset(const char *preset_name, GpuSpoofConfig &out_cfg) {
     }
     if (name == "adreno-660" || name == "adreno660" || name == "sd888") {
         out_cfg.enabled = true;
+        out_cfg.extensions[0] = '\0';
         strlcpy(out_cfg.vendor, "Qualcomm", sizeof(out_cfg.vendor));
         strlcpy(out_cfg.renderer, "Adreno (TM) 660", sizeof(out_cfg.renderer));
         strlcpy(out_cfg.version, "OpenGL ES 3.2 V@0502.0", sizeof(out_cfg.version));
@@ -464,7 +473,7 @@ bool ConfigManager::load_from_file(const std::string &path, bool force) {
 #else
     FileStamp stamp { st.st_mtime, 0, st.st_ino, true };
 #endif
-    if (!force && stamp == last_stamp_) {
+    if (!force && path == last_path_ && stamp == last_stamp_) {
         return true;
     }
 
@@ -484,6 +493,7 @@ bool ConfigManager::load_from_file(const std::string &path, bool force) {
     }
 
     config_.apps.clear();
+    last_path_ = path;
     last_stamp_ = stamp;
 
     // parse defaults
@@ -655,6 +665,7 @@ bool ConfigManager::save_to_file(const std::string &path) {
 
     struct stat st;
     if (stat(path.c_str(), &st) == 0) {
+        last_path_ = path;
 #if defined(__linux__) || defined(__ANDROID__)
         last_stamp_ = { st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_ino, true };
 #else

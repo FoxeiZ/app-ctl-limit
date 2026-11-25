@@ -247,7 +247,19 @@ int Command::execute(int argc, char **argv, int arg_idx, const std::string &pare
                 std::string val;
                 if (has_inline) {
                     val = inline_val;
-                } else if (i + 1 < argc && !looks_like_option(argv[i + 1])) {
+                } else if (i + 1 < argc) {
+                    std::string next_tok = argv[i + 1];
+                    std::string next_key = next_tok;
+                    size_t next_eq = next_tok.find('=');
+                    if (next_eq != std::string::npos) {
+                        next_key = next_tok.substr(0, next_eq);
+                    }
+                    bool next_is_known_flag = (next_tok == "-h" || next_tok == "--help" ||
+                                               next_tok == "--" || find_option(next_key) != nullptr);
+                    if (next_is_known_flag) {
+                        std::cerr << "error: option '" << key << "' requires a value\n";
+                        return 1;
+                    }
                     val = argv[++i];
                 } else {
                     std::cerr << "error: option '" << key << "' requires a value\n";
@@ -262,7 +274,13 @@ int Command::execute(int argc, char **argv, int arg_idx, const std::string &pare
                 if (has_inline) {
                     val = inline_val;
                 } else if (i + 1 < argc && !looks_like_option(argv[i + 1])) {
-                    val = argv[++i];
+                    std::string_view next_tok = argv[i + 1];
+                    // avoid swallowing a positional Android package name (e.g. com.example.game)
+                    bool has_pkg_already = !parsed.positionals().empty() || parsed.package().has_value();
+                    bool looks_like_pkg = (next_tok.find('.') != std::string_view::npos);
+                    if (has_pkg_already || !looks_like_pkg) {
+                        val = argv[++i];
+                    }
                 }
                 parsed.set_value(opt->flag, val);
                 if (!opt->short_flag.empty()) {

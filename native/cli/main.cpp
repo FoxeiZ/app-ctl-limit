@@ -28,8 +28,15 @@ static int handle_list(const ParsedArgs &) {
               << std::setw(10) << "RES SCALE" << std::setw(10) << "TEXTURE" << "\n";
     std::cout << std::string(98, '-') << "\n";
 
+    std::vector<std::string> sorted_pkgs;
+    sorted_pkgs.reserve(cfg.apps.size());
     for (const auto &pair : cfg.apps) {
-        const auto &app = pair.second;
+        sorted_pkgs.push_back(pair.first);
+    }
+    std::sort(sorted_pkgs.begin(), sorted_pkgs.end());
+
+    for (const auto &pkg_key : sorted_pkgs) {
+        const auto &app = cfg.apps.at(pkg_key);
         std::string fps_str = app.fps_limit.enabled ? std::to_string(app.fps_limit.target_fps) : "-";
         std::string cores_str = app.affinity.enabled ? app.affinity.cores_str : "-";
         std::string quota_str = app.cpu_quota.enabled
@@ -39,9 +46,15 @@ static int handle_list(const ParsedArgs &) {
         std::string gpu_str = app.gpu_spoof.enabled
             ? (app.gpu_spoof.renderer[0] ? app.gpu_spoof.renderer : "on")
             : "off";
-        std::string res_str = app.resolution.enabled
-            ? (std::to_string(app.resolution.scale).substr(0, 4) + "x")
-            : "off";
+        std::string res_str = "off";
+        if (app.resolution.enabled) {
+            if (app.resolution.fixed_width > 0 && app.resolution.fixed_height > 0) {
+                res_str = std::to_string(app.resolution.fixed_width) + "x" +
+                          std::to_string(app.resolution.fixed_height);
+            } else {
+                res_str = std::to_string(app.resolution.scale).substr(0, 4) + "x";
+            }
+        }
         std::string tex_str = app.texture.enabled
             ? (std::to_string(app.texture.downscale_factor) + "x" + (app.texture.force_16bit ? " (16b)" : ""))
             : "off";
@@ -138,6 +151,7 @@ static void print_full_config(const std::string &target_label, const AppConfig &
         std::cout << "    Vendor:       " << app.gpu_spoof.vendor << "\n"
                   << "    Renderer:     " << app.gpu_spoof.renderer << "\n"
                   << "    Version:      " << app.gpu_spoof.version << "\n"
+                  << "    Extensions:   " << app.gpu_spoof.extensions << "\n"
                   << "    Model:        " << app.gpu_spoof.device_model << "\n"
                   << "    Manufacturer: " << app.gpu_spoof.device_manufacturer << "\n";
     }
@@ -252,6 +266,7 @@ static int handle_get_gpu(const ParsedArgs &args) {
         if (args.has("--renderer")) { std::cout << app.gpu_spoof.renderer << "\n"; return 0; }
         if (args.has("--vendor")) { std::cout << app.gpu_spoof.vendor << "\n"; return 0; }
         if (args.has("--version")) { std::cout << app.gpu_spoof.version << "\n"; return 0; }
+        if (args.has("--extensions")) { std::cout << app.gpu_spoof.extensions << "\n"; return 0; }
         if (args.has("--model")) { std::cout << app.gpu_spoof.device_model << "\n"; return 0; }
 
         std::cout << "Target: " << target << "\n"
@@ -294,16 +309,71 @@ static int handle_get_texture(const ParsedArgs &args) {
     });
 }
 
+static bool is_valid_alignment(const std::string &s) {
+    return s == "top-left" || s == "tl" || s == "top-right" || s == "tr" ||
+           s == "bottom-left" || s == "bl" || s == "bottom-right" || s == "br";
+}
+
+static bool is_valid_font_size(const std::string &s) {
+    return s == "small" || s == "medium" || s == "large";
+}
+
+static bool is_valid_color(const std::string &s) {
+    return s == "black" || s == "white" || s == "green" || s == "yellow";
+}
+
 static int handle_set_overlay(const ParsedArgs &args) {
     return with_edit_config(args, "overlay", true, [&](AppConfig &cfg) -> int {
         if (args.has("--enable")) cfg.overlay.enabled = true;
         if (args.has("--disable")) cfg.overlay.enabled = false;
-        if (args.has("--align")) cfg.overlay.alignment = str_to_overlay_alignment(args.get_or("--align", "top-left").c_str());
-        if (args.has("--size")) cfg.overlay.font_size = str_to_overlay_font_size(args.get_or("--size", "medium").c_str());
-        if (args.has("--text-color")) cfg.overlay.text_color = str_to_overlay_color(args.get_or("--text-color", "green").c_str());
-        if (args.has("--bg-color")) cfg.overlay.bg_color = str_to_overlay_color(args.get_or("--bg-color", "black").c_str());
-        if (args.has("--border-color")) cfg.overlay.border_color = str_to_overlay_color(args.get_or("--border-color", "green").c_str());
-        if (args.has("--shadow-color")) cfg.overlay.shadow_color = str_to_overlay_color(args.get_or("--shadow-color", "black").c_str());
+        if (args.has("--align")) {
+            std::string val = args.get_or("--align", "");
+            if (!is_valid_alignment(val)) {
+                std::cerr << "error: invalid --align '" << val << "' (expected tl|tr|bl|br|top-left|top-right|bottom-left|bottom-right)\n";
+                return 1;
+            }
+            cfg.overlay.alignment = str_to_overlay_alignment(val.c_str());
+        }
+        if (args.has("--size")) {
+            std::string val = args.get_or("--size", "");
+            if (!is_valid_font_size(val)) {
+                std::cerr << "error: invalid --size '" << val << "' (expected small|medium|large)\n";
+                return 1;
+            }
+            cfg.overlay.font_size = str_to_overlay_font_size(val.c_str());
+        }
+        if (args.has("--text-color")) {
+            std::string val = args.get_or("--text-color", "");
+            if (!is_valid_color(val)) {
+                std::cerr << "error: invalid --text-color '" << val << "' (expected black|white|green|yellow)\n";
+                return 1;
+            }
+            cfg.overlay.text_color = str_to_overlay_color(val.c_str());
+        }
+        if (args.has("--bg-color")) {
+            std::string val = args.get_or("--bg-color", "");
+            if (!is_valid_color(val)) {
+                std::cerr << "error: invalid --bg-color '" << val << "' (expected black|white|green|yellow)\n";
+                return 1;
+            }
+            cfg.overlay.bg_color = str_to_overlay_color(val.c_str());
+        }
+        if (args.has("--border-color")) {
+            std::string val = args.get_or("--border-color", "");
+            if (!is_valid_color(val)) {
+                std::cerr << "error: invalid --border-color '" << val << "' (expected black|white|green|yellow)\n";
+                return 1;
+            }
+            cfg.overlay.border_color = str_to_overlay_color(val.c_str());
+        }
+        if (args.has("--shadow-color")) {
+            std::string val = args.get_or("--shadow-color", "");
+            if (!is_valid_color(val)) {
+                std::cerr << "error: invalid --shadow-color '" << val << "' (expected black|white|green|yellow)\n";
+                return 1;
+            }
+            cfg.overlay.shadow_color = str_to_overlay_color(val.c_str());
+        }
 
         if (args.has("--bg-opacity")) {
             long op = 0;
@@ -402,14 +472,24 @@ static int handle_set_cpu(const ParsedArgs &args) {
             cfg.affinity.enabled = true;
             std::string val = args.get_or("--enable", "");
             if (!val.empty() && val != "true") {
+                uint64_t parsed = parse_cores_mask(val.c_str());
+                if (parsed == 0) {
+                    std::cerr << "error: invalid CPU core mask '" << val << "'\n";
+                    return 1;
+                }
                 strlcpy(cfg.affinity.cores_str, val.c_str(), sizeof(cfg.affinity.cores_str));
-                cfg.affinity.mask = parse_cores_mask(cfg.affinity.cores_str);
+                cfg.affinity.mask = parsed;
             }
         }
         if (args.has("--cores")) {
-            std::string cores = args.get_or("--cores", "0-3");
+            std::string cores = args.get_or("--cores", "");
+            uint64_t parsed = parse_cores_mask(cores.c_str());
+            if (parsed == 0) {
+                std::cerr << "error: invalid --cores value '" << cores << "' (expected e.g. 0-3, 0,1,2,3, or 0x0F)\n";
+                return 1;
+            }
             strlcpy(cfg.affinity.cores_str, cores.c_str(), sizeof(cfg.affinity.cores_str));
-            cfg.affinity.mask = parse_cores_mask(cfg.affinity.cores_str);
+            cfg.affinity.mask = parsed;
             cfg.affinity.enabled = true;
         }
         if (args.has("--quota")) {
@@ -463,6 +543,10 @@ static int handle_set_gpu(const ParsedArgs &args) {
             strlcpy(cfg.gpu_spoof.version, args.get_or("--version", "").c_str(), sizeof(cfg.gpu_spoof.version));
             cfg.gpu_spoof.enabled = true;
         }
+        if (args.has("--extensions")) {
+            strlcpy(cfg.gpu_spoof.extensions, args.get_or("--extensions", "").c_str(), sizeof(cfg.gpu_spoof.extensions));
+            cfg.gpu_spoof.enabled = true;
+        }
         if (args.has("--model")) {
             strlcpy(cfg.gpu_spoof.device_model, args.get_or("--model", "").c_str(), sizeof(cfg.gpu_spoof.device_model));
             cfg.gpu_spoof.enabled = true;
@@ -494,6 +578,11 @@ static int handle_set_resolution(const ParsedArgs &args) {
                 return 1;
             }
             cfg.resolution.scale = sc;
+            // clear fixed dimensions when switching back to scale-factor mode unless explicitly set together
+            if (!args.has("--width") && !args.has("--height")) {
+                cfg.resolution.fixed_width = 0;
+                cfg.resolution.fixed_height = 0;
+            }
             cfg.resolution.enabled = true;
         }
         if (args.has("--width")) {
@@ -513,6 +602,10 @@ static int handle_set_resolution(const ParsedArgs &args) {
             }
             cfg.resolution.fixed_height = static_cast<int32_t>(h);
             cfg.resolution.enabled = true;
+        }
+        if ((cfg.resolution.fixed_width > 0) != (cfg.resolution.fixed_height > 0)) {
+            std::cerr << "error: both --width and --height must be positive for fixed resolution (or both 0 to clear)\n";
+            return 1;
         }
         return 0;
     });
@@ -589,6 +682,7 @@ static Command create_get_gpu_command() {
     cmd.add_option({ "--renderer", "", "Print renderer only", OptionType::NONE });
     cmd.add_option({ "--vendor", "", "Print vendor only", OptionType::NONE });
     cmd.add_option({ "--version", "", "Print GL version only", OptionType::NONE });
+    cmd.add_option({ "--extensions", "", "Print GL extensions only", OptionType::NONE });
     cmd.add_option({ "--model", "", "Print device model only", OptionType::NONE });
     return cmd;
 }
@@ -661,6 +755,7 @@ static Command create_set_gpu_command() {
     cmd.add_option({ "--vendor", "", "Set GPU vendor name", OptionType::REQUIRED, "<name>" });
     cmd.add_option({ "--renderer", "", "Set GPU renderer string", OptionType::REQUIRED, "<name>" });
     cmd.add_option({ "--version", "", "Set OpenGL ES version string", OptionType::REQUIRED, "<ver>" });
+    cmd.add_option({ "--extensions", "", "Set OpenGL ES extensions string", OptionType::REQUIRED, "<ext>" });
     cmd.add_option({ "--model", "", "Set device model string", OptionType::REQUIRED, "<model>" });
     cmd.add_option({ "--manufacturer", "", "Set device manufacturer string", OptionType::REQUIRED, "<mfg>" });
     return cmd;
