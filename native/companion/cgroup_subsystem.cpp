@@ -128,26 +128,41 @@ bool CgroupSubsystem::setup_v2_hierarchy(const std::string &pkg, uint32_t quota_
     return true;
 }
 
-bool CgroupSubsystem::setup_v1_hierarchy(const std::string &pkg, uint32_t quota_us, uint32_t period_us) {
+bool CgroupSubsystem::setup_v1_hierarchy(const std::string &pkg, uint32_t quota_us, uint32_t period_us,
+                                         uint32_t utilization_percent) {
     std::string app_dir = base_path_ + "/" + pkg;
     if (!create_dir_if_missing(app_dir)) {
         LOGE("failed to create cgroup v1 directory: %s", app_dir.c_str());
         return false;
     }
 
-    if (period_us > 0) {
-        uint64_t shares = std::max<uint64_t>(2ULL, (1024ULL * static_cast<uint64_t>(quota_us)) / period_us);
-        write_file(app_dir + "/cpu.shares", std::to_string(shares));
+    uint64_t clamped_pct = std::clamp<uint64_t>(utilization_percent, 1ULL, 100ULL);
+    uint64_t shares = std::clamp<uint64_t>((1024ULL * clamped_pct) / 100ULL, 2ULL, 1024ULL);
+    bool shares_ok = write_file(app_dir + "/cpu.shares", std::to_string(shares));
+
+    std::string period_path = app_dir + "/cpu.cfs_period_us";
+    std::string quota_path = app_dir + "/cpu.cfs_quota_us";
+    struct stat st;
+    bool has_cfs_bandwidth = (stat(period_path.c_str(), &st) == 0 && stat(quota_path.c_str(), &st) == 0);
+    if (!has_cfs_bandwidth) {
+        if (!shares_ok) {
+            LOGE("kernel lacks CONFIG_CFS_BANDWIDTH and cpu.shares write failed for %s", pkg.c_str());
+            return false;
+        }
+        LOGW("kernel lacks CONFIG_CFS_BANDWIDTH; applied cpu.shares=%llu fallback for %s",
+             static_cast<unsigned long long>(shares), pkg.c_str());
+        return true;
     }
 
-    bool period_ok = write_file(app_dir + "/cpu.cfs_period_us", std::to_string(period_us));
-    bool quota_ok = write_file(app_dir + "/cpu.cfs_quota_us", std::to_string(quota_us));
+    bool period_ok = write_file(period_path, std::to_string(period_us));
+    bool quota_ok = write_file(quota_path, std::to_string(quota_us));
     if (!period_ok || !quota_ok) {
         LOGE("failed to write cgroup v1 cfs quota/period for %s", pkg.c_str());
         return false;
     }
 
-    LOGI("cgroup v1 configured for %s: quota=%u period=%u", pkg.c_str(), quota_us, period_us);
+    LOGI("cgroup v1 configured for %s: quota=%u period=%u shares=%llu",
+         pkg.c_str(), quota_us, period_us, static_cast<unsigned long long>(shares));
     return true;
 }
 
@@ -180,8 +195,12 @@ bool CgroupSubsystem::unthrottle_process(int pid, const std::string &pkg) {
         write_file("/sys/fs/cgroup/cgroup.procs", pid_str);
     } else {
         std::string app_dir = base_path_ + "/" + pkg;
-        // reset cfs quota to unthrottled and restore standard shares
-        write_file(app_dir + "/cpu.cfs_quota_us", "-1");
+        // reset cfs quota to unthrottled when supported and restore standard shares
+        std::string quota_path = app_dir + "/cpu.cfs_quota_us";
+        struct stat st;
+        if (stat(quota_path.c_str(), &st) == 0) {
+            write_file(quota_path, "-1");
+        }
         write_file(app_dir + "/cpu.shares", "1024");
         // move entire thread group back to root cpuctl
         if (!write_file("/dev/cpuctl/cgroup.procs", pid_str)) {
@@ -203,7 +222,8 @@ bool CgroupSubsystem::apply_to_process(int pid, const AppConfig &config) {
     uint32_t quota = config.cpu_quota.quota_us;
     uint32_t period = config.cpu_quota.period_us;
 
-    bool ok = is_v2_ ? setup_v2_hierarchy(pkg, quota, period) : setup_v1_hierarchy(pkg, quota, period);
+    bool ok = is_v2_ ? setup_v2_hierarchy(pkg, quota, period)
+                     : setup_v1_hierarchy(pkg, quota, period, config.cpu_quota.utilization_percent);
     if (!ok)
         return false;
 

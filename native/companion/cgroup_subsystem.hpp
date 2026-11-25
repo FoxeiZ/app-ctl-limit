@@ -21,7 +21,7 @@ private:
 
     bool detect_cgroup_version();
     bool setup_v2_hierarchy(const std::string &pkg, uint32_t quota_us, uint32_t period_us);
-    bool setup_v1_hierarchy(const std::string &pkg, uint32_t quota_us, uint32_t period_us);
+    bool setup_v1_hierarchy(const std::string &pkg, uint32_t quota_us, uint32_t period_us, uint32_t utilization_percent);
     bool attach_pid(const std::string &pkg, int pid);
     static bool write_file(const std::string &path, const std::string &content);
 };
