@@ -1,13 +1,12 @@
 #include "graphics_hooks.hpp"
 #include "fps_limiter_controller.hpp"
-#include <shadowhook.h>
+#include "hook_registry.hpp"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <android/log.h>
 #include <atomic>
 #include <cstring>
-#include <dlfcn.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -18,35 +17,39 @@
 
 namespace throttler {
 
+namespace {
+
 using EGLSwapBuffersFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
 using EGLSwapBuffersWithDamageFn = EGLBoolean (*)(EGLDisplay, EGLSurface, const EGLint *, EGLint);
 using EGLGetProcAddressFn = __eglMustCastToProperFunctionPointerType (*)(const char *);
 using EGLPresentationTimeANDROIDFn = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLnsecsANDROID);
+using VkQueuePresentKHRFn = VkResult (*)(VkQueue, const VkPresentInfoKHR *);
 
-static EGLSwapBuffersFn orig_eglSwapBuffers = nullptr;
-static EGLSwapBuffersFn orig_vendor_eglSwapBuffers = nullptr;
-static EGLSwapBuffersWithDamageFn orig_eglSwapBuffersWithDamageKHR = nullptr;
-static EGLSwapBuffersWithDamageFn orig_eglSwapBuffersWithDamageEXT = nullptr;
-static EGLPresentationTimeANDROIDFn orig_eglPresentationTimeANDROID = nullptr;
-static EGLGetProcAddressFn orig_eglGetProcAddress = nullptr;
+EGLSwapBuffersFn orig_eglSwapBuffers = nullptr;
+EGLSwapBuffersFn orig_adreno_eglSwapBuffers = nullptr;
+EGLSwapBuffersFn orig_mali_eglSwapBuffers = nullptr;
+EGLSwapBuffersWithDamageFn orig_eglSwapBuffersWithDamageKHR = nullptr;
+EGLSwapBuffersWithDamageFn orig_eglSwapBuffersWithDamageEXT = nullptr;
+EGLPresentationTimeANDROIDFn orig_eglPresentationTimeANDROID = nullptr;
+EGLGetProcAddressFn orig_eglGetProcAddress = nullptr;
 
-static VkResult (*orig_vkQueuePresentKHR)(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) = nullptr;
-static PFN_vkVoidFunction (*orig_vkGetDeviceProcAddr)(VkDevice device, const char *pName) = nullptr;
-static PFN_vkVoidFunction (*orig_vkGetInstanceProcAddr)(VkInstance instance, const char *pName) = nullptr;
+std::atomic<VkQueuePresentKHRFn> s_orig_vkQueuePresentKHR { nullptr };
+VkQueuePresentKHRFn orig_vkQueuePresentKHR_sym = nullptr;
+PFN_vkVoidFunction (*orig_vkGetDeviceProcAddr)(VkDevice device, const char *pName) = nullptr;
 
 using NativeWindow_queueBufferFn = int (*)(void *, void *, int);
 using Surface_queueBufferFn = int (*)(void *, void *, int);
 using BufferQueueProducer_queueBufferFn = int (*)(void *, int, const void *, void *);
 
-static NativeWindow_queueBufferFn orig_ANativeWindow_queueBuffer = nullptr;
-static NativeWindow_queueBufferFn orig_Surface_hook_queueBuffer = nullptr;
-static Surface_queueBufferFn orig_Surface_queueBuffer = nullptr;
-static BufferQueueProducer_queueBufferFn orig_BufferQueueProducer_queueBuffer = nullptr;
+NativeWindow_queueBufferFn orig_ANativeWindow_queueBuffer = nullptr;
+NativeWindow_queueBufferFn orig_Surface_hook_queueBuffer = nullptr;
+Surface_queueBufferFn orig_Surface_queueBuffer = nullptr;
+BufferQueueProducer_queueBufferFn orig_BufferQueueProducer_queueBuffer = nullptr;
 
-static std::atomic<bool> s_has_egl_or_vk { false };
-static thread_local bool t_in_presentation = false;
+std::atomic<bool> s_has_egl_or_vk { false };
+thread_local bool t_in_presentation = false;
 
-static inline bool is_main_thread() {
+inline bool is_main_thread() {
     return getpid() == gettid();
 }
 
@@ -69,120 +72,107 @@ struct PresentationScope {
     bool should_pace() const { return is_outer; }
 };
 
-static int hooked_ANativeWindow_queueBuffer(void *window, void *buffer, int fenceFd) {
+int hooked_ANativeWindow_queueBuffer(void *window, void *buffer, int fenceFd) {
     if (!s_has_egl_or_vk.load(std::memory_order_relaxed) && !is_main_thread()) {
         PresentationScope scope;
         if (scope.should_pace()) {
-            static uint64_t count = 0;
-            if (++count <= 5 || count % 30 == 0) {
+            static std::atomic<uint64_t> count { 0 };
+            uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (c <= 5 || c % 30 == 0) {
                 LOGI("ANativeWindow_queueBuffer: count=%llu, tid=%d",
-                     static_cast<unsigned long long>(count), gettid());
+                     static_cast<unsigned long long>(c), gettid());
             }
             FpsLimiterController::instance().pace_frame();
         }
     }
-    if (orig_ANativeWindow_queueBuffer) {
-        return orig_ANativeWindow_queueBuffer(window, buffer, fenceFd);
-    }
-    return 0;
+    return orig_ANativeWindow_queueBuffer ? orig_ANativeWindow_queueBuffer(window, buffer, fenceFd) : 0;
 }
 
-static int hooked_Surface_hook_queueBuffer(void *window, void *buffer, int fenceFd) {
+int hooked_Surface_hook_queueBuffer(void *window, void *buffer, int fenceFd) {
     if (!s_has_egl_or_vk.load(std::memory_order_relaxed) && !is_main_thread()) {
         PresentationScope scope;
         if (scope.should_pace()) {
-            static uint64_t count = 0;
-            if (++count <= 5 || count % 30 == 0) {
+            static std::atomic<uint64_t> count { 0 };
+            uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (c <= 5 || c % 30 == 0) {
                 LOGI("Surface_hook_queueBuffer: count=%llu, tid=%d",
-                     static_cast<unsigned long long>(count), gettid());
+                     static_cast<unsigned long long>(c), gettid());
             }
             FpsLimiterController::instance().pace_frame();
         }
     }
-    if (orig_Surface_hook_queueBuffer) {
-        return orig_Surface_hook_queueBuffer(window, buffer, fenceFd);
-    }
-    return 0;
+    return orig_Surface_hook_queueBuffer ? orig_Surface_hook_queueBuffer(window, buffer, fenceFd) : 0;
 }
 
-static int hooked_Surface_queueBuffer(void *surface, void *buffer, int fenceFd) {
+int hooked_Surface_queueBuffer(void *surface, void *buffer, int fenceFd) {
     if (!s_has_egl_or_vk.load(std::memory_order_relaxed) && !is_main_thread()) {
         PresentationScope scope;
         if (scope.should_pace()) {
-            static uint64_t count = 0;
-            if (++count <= 5 || count % 30 == 0) {
+            static std::atomic<uint64_t> count { 0 };
+            uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (c <= 5 || c % 30 == 0) {
                 LOGI("Surface_queueBuffer: count=%llu, tid=%d",
-                     static_cast<unsigned long long>(count), gettid());
+                     static_cast<unsigned long long>(c), gettid());
             }
             FpsLimiterController::instance().pace_frame();
         }
     }
-    if (orig_Surface_queueBuffer) {
-        return orig_Surface_queueBuffer(surface, buffer, fenceFd);
-    }
-    return 0;
+    return orig_Surface_queueBuffer ? orig_Surface_queueBuffer(surface, buffer, fenceFd) : 0;
 }
 
-static int hooked_BufferQueueProducer_queueBuffer(void *this_ptr, int slot, const void *input, void *output) {
+int hooked_BufferQueueProducer_queueBuffer(void *this_ptr, int slot, const void *input, void *output) {
     if (!s_has_egl_or_vk.load(std::memory_order_relaxed) && !is_main_thread()) {
         PresentationScope scope;
         if (scope.should_pace()) {
-            static uint64_t count = 0;
-            if (++count <= 5 || count % 30 == 0) {
+            static std::atomic<uint64_t> count { 0 };
+            uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (c <= 5 || c % 30 == 0) {
                 LOGI("BufferQueueProducer_queueBuffer: count=%llu, tid=%d",
-                     static_cast<unsigned long long>(count), gettid());
+                     static_cast<unsigned long long>(c), gettid());
             }
             FpsLimiterController::instance().pace_frame();
         }
     }
-    if (orig_BufferQueueProducer_queueBuffer) {
-        return orig_BufferQueueProducer_queueBuffer(this_ptr, slot, input, output);
-    }
-    return 0;
+    return orig_BufferQueueProducer_queueBuffer ? orig_BufferQueueProducer_queueBuffer(this_ptr, slot, input, output) : 0;
 }
 
-static EGLBoolean hooked_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
+EGLBoolean handle_egl_swap(EGLDisplay dpy, EGLSurface surf, EGLSwapBuffersFn orig_fn, const char *label, std::atomic<uint64_t> &counter) {
     s_has_egl_or_vk.store(true, std::memory_order_relaxed);
     PresentationScope scope;
     if (scope.should_pace()) {
-        static uint64_t count = 0;
-        if (++count <= 5 || count % 30 == 0) {
-            LOGI("eglSwapBuffers: count=%llu, tid=%d",
-                 static_cast<unsigned long long>(count), gettid());
+        uint64_t c = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 30 == 0) {
+            LOGI("%s: count=%llu, tid=%d", label, static_cast<unsigned long long>(c), gettid());
         }
         FpsLimiterController::instance().pace_frame();
     }
-    if (orig_eglSwapBuffers) {
-        return orig_eglSwapBuffers(dpy, surf);
-    }
-    return EGL_TRUE;
+    return orig_fn ? orig_fn(dpy, surf) : EGL_TRUE;
 }
 
-static EGLBoolean hooked_vendor_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
+EGLBoolean hooked_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
+    static std::atomic<uint64_t> count { 0 };
+    return handle_egl_swap(dpy, surf, orig_eglSwapBuffers, "eglSwapBuffers", count);
+}
+
+EGLBoolean hooked_adreno_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
+    static std::atomic<uint64_t> count { 0 };
+    return handle_egl_swap(dpy, surf, orig_adreno_eglSwapBuffers, "adreno_eglSwapBuffers", count);
+}
+
+EGLBoolean hooked_mali_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
+    static std::atomic<uint64_t> count { 0 };
+    return handle_egl_swap(dpy, surf, orig_mali_eglSwapBuffers, "mali_eglSwapBuffers", count);
+}
+
+EGLBoolean hooked_eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface surf, const EGLint *rects, EGLint n_rects) {
     s_has_egl_or_vk.store(true, std::memory_order_relaxed);
     PresentationScope scope;
     if (scope.should_pace()) {
-        static uint64_t count = 0;
-        if (++count <= 5 || count % 30 == 0) {
-            LOGI("vendor_eglSwapBuffers: count=%llu, tid=%d",
-                 static_cast<unsigned long long>(count), gettid());
-        }
-        FpsLimiterController::instance().pace_frame();
-    }
-    if (orig_vendor_eglSwapBuffers) {
-        return orig_vendor_eglSwapBuffers(dpy, surf);
-    }
-    return EGL_TRUE;
-}
-
-static EGLBoolean hooked_eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface surf, const EGLint *rects, EGLint n_rects) {
-    s_has_egl_or_vk.store(true, std::memory_order_relaxed);
-    PresentationScope scope;
-    if (scope.should_pace()) {
-        static uint64_t count = 0;
-        if (++count <= 5 || count % 30 == 0) {
+        static std::atomic<uint64_t> count { 0 };
+        uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 30 == 0) {
             LOGI("eglSwapBuffersWithDamageKHR: count=%llu, tid=%d",
-                 static_cast<unsigned long long>(count), gettid());
+                 static_cast<unsigned long long>(c), gettid());
         }
         FpsLimiterController::instance().pace_frame();
     }
@@ -195,14 +185,15 @@ static EGLBoolean hooked_eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface 
     return EGL_TRUE;
 }
 
-static EGLBoolean hooked_eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surf, const EGLint *rects, EGLint n_rects) {
+EGLBoolean hooked_eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surf, const EGLint *rects, EGLint n_rects) {
     s_has_egl_or_vk.store(true, std::memory_order_relaxed);
     PresentationScope scope;
     if (scope.should_pace()) {
-        static uint64_t count = 0;
-        if (++count <= 5 || count % 30 == 0) {
+        static std::atomic<uint64_t> count { 0 };
+        uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 30 == 0) {
             LOGI("eglSwapBuffersWithDamageEXT: count=%llu, tid=%d",
-                 static_cast<unsigned long long>(count), gettid());
+                 static_cast<unsigned long long>(c), gettid());
         }
         FpsLimiterController::instance().pace_frame();
     }
@@ -215,19 +206,17 @@ static EGLBoolean hooked_eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface 
     return EGL_TRUE;
 }
 
-static EGLBoolean hooked_eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface surf, EGLnsecsANDROID time) {
-    static uint64_t count = 0;
-    if (++count <= 5 || count % 30 == 0) {
+EGLBoolean hooked_eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface surf, EGLnsecsANDROID time) {
+    static std::atomic<uint64_t> count { 0 };
+    uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (c <= 5 || c % 30 == 0) {
         LOGI("eglPresentationTimeANDROID: count=%llu, tid=%d, time=%lld",
-             static_cast<unsigned long long>(count), gettid(), static_cast<long long>(time));
+             static_cast<unsigned long long>(c), gettid(), static_cast<long long>(time));
     }
-    if (orig_eglPresentationTimeANDROID) {
-        return orig_eglPresentationTimeANDROID(dpy, surf, time);
-    }
-    return EGL_TRUE;
+    return orig_eglPresentationTimeANDROID ? orig_eglPresentationTimeANDROID(dpy, surf, time) : EGL_TRUE;
 }
 
-static __eglMustCastToProperFunctionPointerType hooked_eglGetProcAddress(const char *procname) {
+__eglMustCastToProperFunctionPointerType hooked_eglGetProcAddress(const char *procname) {
     if (procname) {
         if (strcmp(procname, "eglSwapBuffers") == 0) {
             if (!orig_eglSwapBuffers && orig_eglGetProcAddress) {
@@ -258,176 +247,129 @@ static __eglMustCastToProperFunctionPointerType hooked_eglGetProcAddress(const c
         }
     }
 
-    if (orig_eglGetProcAddress) {
-        return orig_eglGetProcAddress(procname);
-    }
-    return nullptr;
+    return orig_eglGetProcAddress ? orig_eglGetProcAddress(procname) : nullptr;
 }
 
-static VkResult hooked_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
+VkResult hooked_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
     s_has_egl_or_vk.store(true, std::memory_order_relaxed);
     PresentationScope scope;
     if (scope.should_pace()) {
-        static uint64_t count = 0;
-        if (++count <= 5 || count % 30 == 0) {
+        static std::atomic<uint64_t> count { 0 };
+        uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 30 == 0) {
             LOGI("vkQueuePresentKHR: count=%llu, tid=%d",
-                 static_cast<unsigned long long>(count), gettid());
+                 static_cast<unsigned long long>(c), gettid());
         }
         FpsLimiterController::instance().pace_frame();
     }
-    if (orig_vkQueuePresentKHR) {
-        return orig_vkQueuePresentKHR(queue, pPresentInfo);
-    }
-    return VK_SUCCESS;
+    auto fn = s_orig_vkQueuePresentKHR.load(std::memory_order_acquire);
+    if (!fn)
+        fn = orig_vkQueuePresentKHR_sym;
+    return fn ? fn(queue, pPresentInfo) : VK_SUCCESS;
 }
 
-static PFN_vkVoidFunction hooked_vkGetDeviceProcAddr(VkDevice device, const char *pName) {
+PFN_vkVoidFunction intercept_vkQueuePresentKHR(PFN_vkVoidFunction real_fn) {
+    if (!real_fn)
+        return nullptr;
+    VkQueuePresentKHRFn expected = nullptr;
+    s_orig_vkQueuePresentKHR.compare_exchange_strong(
+        expected, reinterpret_cast<VkQueuePresentKHRFn>(real_fn), std::memory_order_acq_rel);
+    return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkQueuePresentKHR);
+}
+
+PFN_vkVoidFunction hooked_vkGetDeviceProcAddr(VkDevice device, const char *pName) {
     if (pName && strcmp(pName, "vkQueuePresentKHR") == 0) {
         if (orig_vkGetDeviceProcAddr) {
             PFN_vkVoidFunction real_func = orig_vkGetDeviceProcAddr(device, pName);
-            if (real_func && !orig_vkQueuePresentKHR) {
-                orig_vkQueuePresentKHR = reinterpret_cast<VkResult (*)(VkQueue, const VkPresentInfoKHR *)>(real_func);
-            }
+            if (!real_func)
+                return nullptr;
+            return intercept_vkQueuePresentKHR(real_func);
         }
         return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkQueuePresentKHR);
     }
 
-    if (orig_vkGetDeviceProcAddr) {
-        return orig_vkGetDeviceProcAddr(device, pName);
-    }
-    return nullptr;
+    return orig_vkGetDeviceProcAddr ? orig_vkGetDeviceProcAddr(device, pName) : nullptr;
 }
 
-static PFN_vkVoidFunction hooked_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
-    if (pName && strcmp(pName, "vkQueuePresentKHR") == 0) {
-        if (orig_vkGetInstanceProcAddr) {
-            PFN_vkVoidFunction real_func = orig_vkGetInstanceProcAddr(instance, pName);
-            if (real_func && !orig_vkQueuePresentKHR) {
-                orig_vkQueuePresentKHR = reinterpret_cast<VkResult (*)(VkQueue, const VkPresentInfoKHR *)>(real_func);
-            }
+void hook_egl_symbols() {
+    auto &reg = HookRegistry::instance();
+    reg.hook_symbol("libEGL.so", "eglSwapBuffers",
+                    reinterpret_cast<void *>(hooked_eglSwapBuffers),
+                    reinterpret_cast<void **>(&orig_eglSwapBuffers));
+
+    reg.hook_symbol("libEGL.so", "eglSwapBuffersWithDamageKHR",
+                    reinterpret_cast<void *>(hooked_eglSwapBuffersWithDamageKHR),
+                    reinterpret_cast<void **>(&orig_eglSwapBuffersWithDamageKHR));
+
+    reg.hook_symbol("libEGL.so", "eglSwapBuffersWithDamageEXT",
+                    reinterpret_cast<void *>(hooked_eglSwapBuffersWithDamageEXT),
+                    reinterpret_cast<void **>(&orig_eglSwapBuffersWithDamageEXT));
+
+    reg.hook_symbol("libEGL.so", "eglPresentationTimeANDROID",
+                    reinterpret_cast<void *>(hooked_eglPresentationTimeANDROID),
+                    reinterpret_cast<void **>(&orig_eglPresentationTimeANDROID));
+
+    reg.hook_symbol("libEGL.so", "eglGetProcAddress",
+                    reinterpret_cast<void *>(hooked_eglGetProcAddress),
+                    reinterpret_cast<void **>(&orig_eglGetProcAddress));
+
+    reg.hook_symbol("libEGL_adreno.so", "eglSwapBuffers",
+                    reinterpret_cast<void *>(hooked_adreno_eglSwapBuffers),
+                    reinterpret_cast<void **>(&orig_adreno_eglSwapBuffers));
+
+    reg.hook_symbol("libGLES_mali.so", "eglSwapBuffers",
+                    reinterpret_cast<void *>(hooked_mali_eglSwapBuffers),
+                    reinterpret_cast<void **>(&orig_mali_eglSwapBuffers));
+}
+
+void hook_vulkan_symbols() {
+    auto &reg = HookRegistry::instance();
+    if (reg.hook_symbol("libvulkan.so", "vkQueuePresentKHR",
+                        reinterpret_cast<void *>(hooked_vkQueuePresentKHR),
+                        reinterpret_cast<void **>(&orig_vkQueuePresentKHR_sym))) {
+        if (orig_vkQueuePresentKHR_sym) {
+            s_orig_vkQueuePresentKHR.store(orig_vkQueuePresentKHR_sym, std::memory_order_release);
         }
-        return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkQueuePresentKHR);
     }
 
-    if (orig_vkGetInstanceProcAddr) {
-        return orig_vkGetInstanceProcAddr(instance, pName);
-    }
-    return nullptr;
+    reg.hook_symbol("libvulkan.so", "vkGetDeviceProcAddr",
+                    reinterpret_cast<void *>(hooked_vkGetDeviceProcAddr),
+                    reinterpret_cast<void **>(&orig_vkGetDeviceProcAddr));
+
+    reg.register_vk_instance_proc_interceptor("vkQueuePresentKHR", intercept_vkQueuePresentKHR);
 }
 
-static bool hook_target_symbol(void *dl_handle, const char *lib_name, const char *sym_name, void *hook_fn, void **orig_fn) {
-    // try direct sym_addr hook first if library handle is loaded
-    if (dl_handle) {
-        void *sym_addr = dlsym(dl_handle, sym_name);
-        if (sym_addr) {
-            void *stub = shadowhook_hook_sym_addr(sym_addr, hook_fn, orig_fn);
-            int err = shadowhook_get_errno();
-            LOGI("hook_sym_addr %s:%s at %p -> stub=%p, err=%d (%s)",
-                 lib_name, sym_name, sym_addr, stub, err, shadowhook_to_errmsg(err));
-            if (err == SHADOWHOOK_ERRNO_OK) {
-                return true;
-            }
-        }
-    }
+void hook_surface_symbols() {
+    auto &reg = HookRegistry::instance();
+    reg.hook_symbol("libgui.so",
+                    "_ZN7android7Surface16hook_queueBufferEP13ANativeWindowP19ANativeWindowBufferi",
+                    reinterpret_cast<void *>(hooked_Surface_hook_queueBuffer),
+                    reinterpret_cast<void **>(&orig_Surface_hook_queueBuffer));
 
-    // register sym_name hook for deferred or current resolution
-    void *stub = shadowhook_hook_sym_name(lib_name, sym_name, hook_fn, orig_fn);
-    int err = shadowhook_get_errno();
-    LOGI("hook_sym_name %s:%s -> stub=%p, err=%d (%s)",
-         lib_name, sym_name, stub, err, shadowhook_to_errmsg(err));
-    return (stub != nullptr && err == SHADOWHOOK_ERRNO_OK);
+    reg.hook_symbol("libgui.so",
+                    "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferi",
+                    reinterpret_cast<void *>(hooked_Surface_queueBuffer),
+                    reinterpret_cast<void **>(&orig_Surface_queueBuffer));
+
+    reg.hook_symbol("libgui.so",
+                    "_ZN7android19BufferQueueProducer11queueBufferEiRKNS_22IGraphicBufferProducer16QueueBufferInputEPNS1_17QueueBufferOutputE",
+                    reinterpret_cast<void *>(hooked_BufferQueueProducer_queueBuffer),
+                    reinterpret_cast<void **>(&orig_BufferQueueProducer_queueBuffer));
+
+    reg.hook_symbol("libnativewindow.so", "ANativeWindow_queueBuffer",
+                    reinterpret_cast<void *>(hooked_ANativeWindow_queueBuffer),
+                    reinterpret_cast<void **>(&orig_ANativeWindow_queueBuffer));
 }
 
-static void hook_egl_symbols(void *egl_handle) {
-    hook_target_symbol(egl_handle, "libEGL.so", "eglSwapBuffers",
-                       reinterpret_cast<void *>(hooked_eglSwapBuffers),
-                       reinterpret_cast<void **>(&orig_eglSwapBuffers));
-
-    hook_target_symbol(egl_handle, "libEGL.so", "eglSwapBuffersWithDamageKHR",
-                       reinterpret_cast<void *>(hooked_eglSwapBuffersWithDamageKHR),
-                       reinterpret_cast<void **>(&orig_eglSwapBuffersWithDamageKHR));
-
-    hook_target_symbol(egl_handle, "libEGL.so", "eglSwapBuffersWithDamageEXT",
-                       reinterpret_cast<void *>(hooked_eglSwapBuffersWithDamageEXT),
-                       reinterpret_cast<void **>(&orig_eglSwapBuffersWithDamageEXT));
-
-    hook_target_symbol(egl_handle, "libEGL.so", "eglPresentationTimeANDROID",
-                       reinterpret_cast<void *>(hooked_eglPresentationTimeANDROID),
-                       reinterpret_cast<void **>(&orig_eglPresentationTimeANDROID));
-
-    hook_target_symbol(egl_handle, "libEGL.so", "eglGetProcAddress",
-                       reinterpret_cast<void *>(hooked_eglGetProcAddress),
-                       reinterpret_cast<void **>(&orig_eglGetProcAddress));
-
-    // attempt to hook vendor graphics driver directly if loaded
-    void *adreno_handle = dlopen("/vendor/lib64/egl/libEGL_adreno.so", RTLD_NOW);
-    if (!adreno_handle) {
-        adreno_handle = dlopen("libEGL_adreno.so", RTLD_NOW);
-    }
-    hook_target_symbol(adreno_handle, "libEGL_adreno.so", "eglSwapBuffers",
-                       reinterpret_cast<void *>(hooked_vendor_eglSwapBuffers),
-                       reinterpret_cast<void **>(&orig_vendor_eglSwapBuffers));
-
-    // register deferred hook on generic Mali driver
-    hook_target_symbol(nullptr, "libGLES_mali.so", "eglSwapBuffers",
-                       reinterpret_cast<void *>(hooked_vendor_eglSwapBuffers),
-                       reinterpret_cast<void **>(&orig_vendor_eglSwapBuffers));
-}
-
-static void hook_vulkan_symbols(void *vk_handle) {
-    hook_target_symbol(vk_handle, "libvulkan.so", "vkQueuePresentKHR",
-                       reinterpret_cast<void *>(hooked_vkQueuePresentKHR),
-                       reinterpret_cast<void **>(&orig_vkQueuePresentKHR));
-
-    hook_target_symbol(vk_handle, "libvulkan.so", "vkGetDeviceProcAddr",
-                       reinterpret_cast<void *>(hooked_vkGetDeviceProcAddr),
-                       reinterpret_cast<void **>(&orig_vkGetDeviceProcAddr));
-
-    hook_target_symbol(vk_handle, "libvulkan.so", "vkGetInstanceProcAddr",
-                       reinterpret_cast<void *>(hooked_vkGetInstanceProcAddr),
-                       reinterpret_cast<void **>(&orig_vkGetInstanceProcAddr));
-}
-
-static void hook_surface_symbols(void *gui_handle, void *nw_handle) {
-    hook_target_symbol(gui_handle, "libgui.so",
-                       "_ZN7android7Surface16hook_queueBufferEP13ANativeWindowP19ANativeWindowBufferi",
-                       reinterpret_cast<void *>(hooked_Surface_hook_queueBuffer),
-                       reinterpret_cast<void **>(&orig_Surface_hook_queueBuffer));
-
-    hook_target_symbol(gui_handle, "libgui.so",
-                       "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferi",
-                       reinterpret_cast<void *>(hooked_Surface_queueBuffer),
-                       reinterpret_cast<void **>(&orig_Surface_queueBuffer));
-
-    hook_target_symbol(gui_handle, "libgui.so",
-                       "_ZN7android19BufferQueueProducer11queueBufferEiRKNS_22IGraphicBufferProducer16QueueBufferInputEPNS1_17QueueBufferOutputE",
-                       reinterpret_cast<void *>(hooked_BufferQueueProducer_queueBuffer),
-                       reinterpret_cast<void **>(&orig_BufferQueueProducer_queueBuffer));
-
-    hook_target_symbol(nw_handle, "libnativewindow.so", "ANativeWindow_queueBuffer",
-                       reinterpret_cast<void *>(hooked_ANativeWindow_queueBuffer),
-                       reinterpret_cast<void **>(&orig_ANativeWindow_queueBuffer));
-}
+} // namespace
 
 bool install_graphics_hooks() {
     LOGI("installing graphics present hooks via ShadowHook");
-    int init_res = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
-    LOGI("shadowhook_init returned %d (%s)", init_res, shadowhook_to_errmsg(init_res));
+    HookRegistry::instance().init_shadowhook();
 
-    void *egl_handle = dlopen("libEGL.so", RTLD_NOW);
-    void *vk_handle = dlopen("libvulkan.so", RTLD_NOW);
-    void *gui_handle = dlopen("libgui.so", RTLD_NOW);
-    if (!gui_handle) {
-        gui_handle = dlopen("/system/lib64/libgui.so", RTLD_NOW);
-    }
-    void *nw_handle = dlopen("libnativewindow.so", RTLD_NOW);
-    if (!nw_handle) {
-        nw_handle = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
-    }
-
-    hook_egl_symbols(egl_handle);
-    hook_vulkan_symbols(vk_handle);
-    hook_surface_symbols(gui_handle, nw_handle);
+    hook_egl_symbols();
+    hook_vulkan_symbols();
+    hook_surface_symbols();
 
     return true;
 }

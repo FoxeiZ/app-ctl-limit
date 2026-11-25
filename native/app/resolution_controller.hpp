@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <jni.h>
+#include <mutex>
 #include <string>
 
 namespace throttler {
@@ -20,42 +21,36 @@ public:
     void post_specialize() override;
     void shutdown() override;
 
-    const ResolutionConfig &get_config() const { return config_; }
-    bool is_enabled() const { return config_.enabled; }
-    ResolutionMode get_mode() const { return config_.mode; }
-    bool has_pending_reload() const { return reload_needed_.load(std::memory_order_relaxed); }
+    ResolutionConfig get_config() const;
+    bool is_enabled() const { return enabled_.load(std::memory_order_acquire); }
+    ResolutionMode get_mode() const;
+    bool has_pending_reload() const { return reload_needed_.load(std::memory_order_acquire); }
 
     void on_native_window_acquired(ANativeWindow *window);
     void filter_surface_query(int32_t attribute, int32_t *value);
     int32_t get_scaled_width(int32_t base_width = 0) const;
     int32_t get_scaled_height(int32_t base_height = 0) const;
-    int32_t get_orig_width() const { return orig_w_; }
-    int32_t get_orig_height() const { return orig_h_; }
-    void record_max_dimensions(int32_t w, int32_t h) {
-        if (w > orig_w_)
-            orig_w_ = w;
-        if (h > orig_h_)
-            orig_h_ = h;
-    }
+    int32_t get_orig_width() const;
+    int32_t get_orig_height() const;
+    void record_max_dimensions(int32_t w, int32_t h);
     void set_active_dimensions(int32_t w, int32_t h);
-    int32_t get_active_width() const { return scaled_w_ > 0 ? scaled_w_ : orig_w_; }
-    int32_t get_active_height() const { return scaled_h_ > 0 ? scaled_h_ : orig_h_; }
-    bool is_target_dimension(int32_t w, int32_t h) const {
-        return (scaled_w_ > 0 && w == scaled_w_ && scaled_h_ > 0 && h == scaled_h_);
-    }
+    int32_t get_active_width() const;
+    int32_t get_active_height() const;
+    bool is_target_dimension(int32_t w, int32_t h) const;
 
     void schedule_reload();
     void on_frame();
-    void set_jvm(JavaVM *jvm) { jvm_ = jvm; }
 
 private:
     ResolutionController() = default;
 
+    mutable std::mutex mutex_;
+    std::atomic<bool> enabled_ { false };
     ResolutionConfig config_;
     std::string package_name_;
     bool hooks_installed_ = false;
 
-    std::atomic<ANativeWindow *> active_window_ { nullptr };
+    ANativeWindow *active_window_ = nullptr;
     std::atomic<bool> reload_needed_ { false };
     std::atomic<bool> res_dirty_ { false };
     int32_t orig_w_ = 0;
@@ -64,15 +59,14 @@ private:
     int32_t scaled_w_ = 0;
     int32_t scaled_h_ = 0;
 
-    JavaVM *jvm_ = nullptr;
     jclass hook_class_ = nullptr;
     jmethodID apply_resolution_mid_ = nullptr;
     bool dex_loaded_ = false;
 
-    JNIEnv *get_jni_env();
-    bool load_dex_class(JNIEnv *env);
-    jobject get_foreground_activity(JNIEnv *env);
-    void apply_resolution_to_activity(JNIEnv *env, jobject activity);
+    int32_t get_scaled_width_locked(int32_t base_width) const;
+    int32_t get_scaled_height_locked(int32_t base_height) const;
+    bool load_dex_class_locked(JNIEnv *env);
+    void apply_resolution_to_activity_locked(JNIEnv *env, jobject activity);
 
     void install_hooks();
     void reload_config_from_file();

@@ -1,4 +1,5 @@
 #include "companion_manager.hpp"
+#include "../ipc_io.hpp"
 
 #include <android/log.h>
 #include <cstring>
@@ -24,41 +25,14 @@ CompanionManager::CompanionManager() {
 }
 
 bool CompanionManager::init() {
-    if (initialized_)
-        return true;
+    std::call_once(init_flag_, [this]() {
+        LOGI("initializing root companion manager");
+        ConfigManager::instance().load_from_file();
 
-    LOGI("initializing root companion manager");
-    ConfigManager::instance().load_from_file();
-
-    for (auto &sub : subsystems_) {
-        sub->init();
-    }
-
-    initialized_ = true;
-    return true;
-}
-
-static bool read_exact(int fd, void *buf, size_t len) {
-    uint8_t *p = static_cast<uint8_t *>(buf);
-    size_t total = 0;
-    while (total < len) {
-        ssize_t n = read(fd, p + total, len - total);
-        if (n <= 0)
-            return false;
-        total += n;
-    }
-    return true;
-}
-
-static bool write_exact(int fd, const void *buf, size_t len) {
-    const uint8_t *p = static_cast<const uint8_t *>(buf);
-    size_t total = 0;
-    while (total < len) {
-        ssize_t n = write(fd, p + total, len - total);
-        if (n <= 0)
-            return false;
-        total += n;
-    }
+        for (auto &sub : subsystems_) {
+            sub->init();
+        }
+    });
     return true;
 }
 

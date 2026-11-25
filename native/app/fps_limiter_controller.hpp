@@ -2,11 +2,18 @@
 #define ZYGISK_THROTTLER_FPS_LIMITER_CONTROLLER_HPP
 
 #include "../subsystem.hpp"
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <time.h>
 
 namespace throttler {
+
+// async-signal-safe reload flags set by the live-update signal handler
+bool consume_overlay_reload_flag();
+bool has_overlay_reload_flag();
+bool consume_resolution_reload_flag();
+bool has_resolution_reload_flag();
 
 class FpsLimiterController : public IAppSubsystem {
 public:
@@ -18,15 +25,15 @@ public:
     void shutdown() override;
 
     void pace_frame();
-    bool is_enabled() const { return enabled_; }
-    uint32_t get_target_fps() const { return target_fps_; }
+    bool is_enabled() const { return enabled_.load(std::memory_order_acquire); }
+    uint32_t get_target_fps() const { return target_fps_.load(std::memory_order_acquire); }
 
 private:
     FpsLimiterController() = default;
 
     std::mutex mutex_;
-    bool enabled_ = false;
-    uint32_t target_fps_ = 60;
+    std::atomic<bool> enabled_ { false };
+    std::atomic<uint32_t> target_fps_ { 60 };
     uint64_t frame_interval_ns_ = 16666666;
     uint64_t last_presentation_ns_ = 0;
     uint64_t frame_count_ = 0;

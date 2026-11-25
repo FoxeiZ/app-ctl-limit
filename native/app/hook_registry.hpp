@@ -1,0 +1,29 @@
+#ifndef ZYGISK_THROTTLER_HOOK_REGISTRY_HPP
+#define ZYGISK_THROTTLER_HOOK_REGISTRY_HPP
+
+#include <vulkan/vulkan.h>
+
+namespace throttler {
+
+using VkProcInterceptor = PFN_vkVoidFunction (*)(PFN_vkVoidFunction real_fn);
+
+class HookRegistry {
+public:
+    static HookRegistry &instance();
+
+    void init_shadowhook();
+
+    // hooks a symbol using RTLD_NOLOAD first (avoiding eager dlopen) and falls back to deferred sym_name hook
+    bool hook_symbol(const char *lib_name, const char *sym_name, void *proxy, void **orig_out);
+
+    // registers an interceptor on the shared vkGetInstanceProcAddr hook
+    void register_vk_instance_proc_interceptor(const char *proc_name, VkProcInterceptor interceptor);
+
+private:
+    HookRegistry() = default;
+    void ensure_vk_instance_proc_hooked();
+};
+
+} // namespace throttler
+
+#endif

@@ -378,6 +378,7 @@ bool get_gpu_preset(const char *preset_name, GpuSpoofConfig &out_cfg) {
 }
 
 bool ConfigManager::load_from_file(const std::string &path, bool force) {
+    std::lock_guard<std::mutex> lock(mutex_);
     struct stat st;
     if (stat(path.c_str(), &st) != 0) {
         return false;
@@ -512,6 +513,7 @@ static cJSON *serialize_subsystems(const AppConfig &cfg) {
 }
 
 bool ConfigManager::save_to_file(const std::string &path) {
+    std::lock_guard<std::mutex> lock(mutex_);
     cJSON *root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "version", 1);
 
@@ -556,6 +558,7 @@ bool ConfigManager::save_to_file(const std::string &path) {
 }
 
 std::optional<AppConfig> ConfigManager::find_app_config(const std::string &package_name) {
+    std::lock_guard<std::mutex> lock(mutex_);
     auto it = config_.apps.find(package_name);
     if (it != config_.apps.end()) {
         return it->second;
@@ -564,11 +567,28 @@ std::optional<AppConfig> ConfigManager::find_app_config(const std::string &packa
 }
 
 void ConfigManager::set_app_config(const AppConfig &app_cfg) {
+    std::lock_guard<std::mutex> lock(mutex_);
     config_.apps[app_cfg.package_name] = app_cfg;
 }
 
 bool ConfigManager::remove_app_config(const std::string &package_name) {
+    std::lock_guard<std::mutex> lock(mutex_);
     return config_.apps.erase(package_name) > 0;
+}
+
+ThrottlerConfig ConfigManager::get_config() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return config_;
+}
+
+AppConfig ConfigManager::get_defaults() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return config_.defaults;
+}
+
+void ConfigManager::set_defaults(const AppConfig &defaults) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_.defaults = defaults;
 }
 
 } // namespace throttler

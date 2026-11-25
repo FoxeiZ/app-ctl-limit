@@ -1,0 +1,137 @@
+#include "hook_registry.hpp"
+#include <shadowhook.h>
+
+#include <android/log.h>
+#include <dlfcn.h>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+#define TAG "ZygiskThrottlerHooks"
+#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+namespace throttler {
+
+namespace {
+
+std::once_flag s_shadowhook_once;
+std::once_flag s_vk_ipa_once;
+
+std::mutex s_hook_mutex;
+std::unordered_set<void *> s_hooked_addrs;
+std::unordered_set<std::string> s_hooked_names;
+
+std::mutex s_vk_map_mutex;
+std::unordered_map<std::string, VkProcInterceptor> s_vk_interceptors;
+PFN_vkVoidFunction (*orig_vkGetInstanceProcAddr)(VkInstance, const char *) = nullptr;
+
+PFN_vkVoidFunction hooked_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
+    PFN_vkVoidFunction real_fn = orig_vkGetInstanceProcAddr ? orig_vkGetInstanceProcAddr(instance, pName) : nullptr;
+    if (!pName || !real_fn) {
+        return real_fn;
+    }
+
+    VkProcInterceptor interceptor = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(s_vk_map_mutex);
+        auto it = s_vk_interceptors.find(pName);
+        if (it != s_vk_interceptors.end()) {
+            interceptor = it->second;
+        }
+    }
+
+    if (interceptor) {
+        return interceptor(real_fn);
+    }
+    return real_fn;
+}
+
+} // namespace
+
+HookRegistry &HookRegistry::instance() {
+    static HookRegistry registry;
+    return registry;
+}
+
+void HookRegistry::init_shadowhook() {
+    std::call_once(s_shadowhook_once, []() {
+#ifdef NDEBUG
+        constexpr bool debuggable = false;
+#else
+        constexpr bool debuggable = true;
+#endif
+        int res = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, debuggable);
+        LOGI("shadowhook_init(UNIQUE, debug=%d) -> %d (%s)",
+             debuggable ? 1 : 0, res, shadowhook_to_errmsg(res));
+    });
+}
+
+bool HookRegistry::hook_symbol(const char *lib_name, const char *sym_name, void *proxy, void **orig_out) {
+    if (!lib_name || !sym_name || !proxy || !orig_out)
+        return false;
+
+    init_shadowhook();
+
+    std::lock_guard<std::mutex> lock(s_hook_mutex);
+
+    // probe already-loaded library without forcing an unused driver into memory
+    void *handle = dlopen(lib_name, RTLD_NOW | RTLD_NOLOAD);
+    if (handle) {
+        void *sym_addr = dlsym(handle, sym_name);
+        if (sym_addr) {
+            if (s_hooked_addrs.count(sym_addr) > 0) {
+                LOGD("skipping duplicate hook for %s:%s at %p", lib_name, sym_name, sym_addr);
+                return false;
+            }
+            void *stub = shadowhook_hook_sym_addr(sym_addr, proxy, orig_out);
+            int err = shadowhook_get_errno();
+            if (stub && err == SHADOWHOOK_ERRNO_OK) {
+                s_hooked_addrs.insert(sym_addr);
+                LOGD("hooked addr %s:%s at %p", lib_name, sym_name, sym_addr);
+                return true;
+            }
+            LOGW("hook_sym_addr %s:%s failed: err %d (%s)",
+                 lib_name, sym_name, err, shadowhook_to_errmsg(err));
+        }
+    }
+
+    std::string key = std::string(lib_name) + ":" + sym_name;
+    if (s_hooked_names.count(key) > 0) {
+        LOGD("skipping duplicate deferred hook for %s", key.c_str());
+        return false;
+    }
+
+    void *stub = shadowhook_hook_sym_name(lib_name, sym_name, proxy, orig_out);
+    int err = shadowhook_get_errno();
+    if (stub && (err == SHADOWHOOK_ERRNO_OK || err == SHADOWHOOK_ERRNO_PENDING)) {
+        s_hooked_names.insert(key);
+        LOGD("hooked sym %s -> status %d (%s)", key.c_str(), err, shadowhook_to_errmsg(err));
+        return true;
+    }
+    LOGW("hook_sym_name %s failed: err %d (%s)", key.c_str(), err, shadowhook_to_errmsg(err));
+    return false;
+}
+
+void HookRegistry::ensure_vk_instance_proc_hooked() {
+    std::call_once(s_vk_ipa_once, [this]() {
+        hook_symbol("libvulkan.so", "vkGetInstanceProcAddr",
+                    reinterpret_cast<void *>(hooked_vkGetInstanceProcAddr),
+                    reinterpret_cast<void **>(&orig_vkGetInstanceProcAddr));
+    });
+}
+
+void HookRegistry::register_vk_instance_proc_interceptor(const char *proc_name, VkProcInterceptor interceptor) {
+    if (!proc_name || !interceptor)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(s_vk_map_mutex);
+        s_vk_interceptors[proc_name] = interceptor;
+    }
+    ensure_vk_instance_proc_hooked();
+}
+
+} // namespace throttler

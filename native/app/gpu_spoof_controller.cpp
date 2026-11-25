@@ -1,13 +1,13 @@
 #include "gpu_spoof_controller.hpp"
-#include <shadowhook.h>
+#include "hook_registry.hpp"
 
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <GLES3/gl3.h>
 #include <algorithm>
 #include <android/log.h>
+#include <atomic>
 #include <cstring>
-#include <dlfcn.h>
 #include <string>
 #include <sys/system_properties.h>
 #include <vulkan/vulkan.h>
@@ -20,17 +20,31 @@
 
 namespace throttler {
 
-static const GLubyte *(*orig_glGetString)(GLenum name) = nullptr;
-static const GLubyte *(*orig_glGetStringi)(GLenum name, GLuint index) = nullptr;
+namespace {
 
-static void (*orig_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties *) = nullptr;
-static void (*orig_vkGetPhysicalDeviceProperties2)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *) = nullptr;
-static void (*orig_vkGetPhysicalDeviceProperties2KHR)(VkPhysicalDevice, VkPhysicalDeviceProperties2KHR *) = nullptr;
-static PFN_vkVoidFunction (*orig_vkGetInstanceProcAddr)(VkInstance, const char *) = nullptr;
+using GlGetStringFn = const GLubyte *(*)(GLenum);
+using GlGetStringiFn = const GLubyte *(*)(GLenum, GLuint);
+using VkGetPhysDevPropsFn = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
+using VkGetPhysDevProps2Fn = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
+using VkGetPhysDevProps2KhrFn = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2KHR *);
 
-static int (*orig___system_property_get)(const char *name, char *value) = nullptr;
+GlGetStringFn orig_gles2_glGetString = nullptr;
+GlGetStringFn orig_gles3_glGetString = nullptr;
+GlGetStringFn orig_gles1_glGetString = nullptr;
+GlGetStringiFn orig_gles2_glGetStringi = nullptr;
+GlGetStringiFn orig_gles3_glGetStringi = nullptr;
 
-static uint32_t resolve_vendor_id(const char *vendor_str) {
+std::atomic<VkGetPhysDevPropsFn> s_orig_vkGetPhysicalDeviceProperties { nullptr };
+std::atomic<VkGetPhysDevProps2Fn> s_orig_vkGetPhysicalDeviceProperties2 { nullptr };
+std::atomic<VkGetPhysDevProps2KhrFn> s_orig_vkGetPhysicalDeviceProperties2KHR { nullptr };
+
+VkGetPhysDevPropsFn orig_vkGetPhysicalDeviceProperties_sym = nullptr;
+VkGetPhysDevProps2Fn orig_vkGetPhysicalDeviceProperties2_sym = nullptr;
+VkGetPhysDevProps2KhrFn orig_vkGetPhysicalDeviceProperties2KHR_sym = nullptr;
+
+int (*orig___system_property_get)(const char *name, char *value) = nullptr;
+
+uint32_t resolve_vendor_id(const char *vendor_str) {
     if (!vendor_str || vendor_str[0] == '\0')
         return 0;
     std::string v = vendor_str;
@@ -50,7 +64,7 @@ static uint32_t resolve_vendor_id(const char *vendor_str) {
     return 0;
 }
 
-static const GLubyte *hooked_glGetString(GLenum name) {
+const GLubyte *handle_glGetString(GLenum name, GlGetStringFn orig_fn) {
     const auto &cfg = GpuSpoofController::instance().get_config();
     if (cfg.enabled) {
         if (name == GL_RENDERER && cfg.renderer[0] != '\0') {
@@ -66,20 +80,30 @@ static const GLubyte *hooked_glGetString(GLenum name) {
             return reinterpret_cast<const GLubyte *>(cfg.extensions);
         }
     }
-    if (orig_glGetString) {
-        return orig_glGetString(name);
-    }
-    return nullptr;
+    return orig_fn ? orig_fn(name) : nullptr;
 }
 
-static const GLubyte *hooked_glGetStringi(GLenum name, GLuint index) {
-    if (orig_glGetStringi) {
-        return orig_glGetStringi(name, index);
-    }
-    return nullptr;
+const GLubyte *hooked_gles2_glGetString(GLenum name) {
+    return handle_glGetString(name, orig_gles2_glGetString);
 }
 
-static void apply_spoof_to_vk_properties(VkPhysicalDeviceProperties *pProperties) {
+const GLubyte *hooked_gles3_glGetString(GLenum name) {
+    return handle_glGetString(name, orig_gles3_glGetString);
+}
+
+const GLubyte *hooked_gles1_glGetString(GLenum name) {
+    return handle_glGetString(name, orig_gles1_glGetString);
+}
+
+const GLubyte *hooked_gles2_glGetStringi(GLenum name, GLuint index) {
+    return orig_gles2_glGetStringi ? orig_gles2_glGetStringi(name, index) : nullptr;
+}
+
+const GLubyte *hooked_gles3_glGetStringi(GLenum name, GLuint index) {
+    return orig_gles3_glGetStringi ? orig_gles3_glGetStringi(name, index) : nullptr;
+}
+
+void apply_spoof_to_vk_properties(VkPhysicalDeviceProperties *pProperties) {
     if (!pProperties)
         return;
     const auto &cfg = GpuSpoofController::instance().get_config();
@@ -95,50 +119,68 @@ static void apply_spoof_to_vk_properties(VkPhysicalDeviceProperties *pProperties
     }
 }
 
-static void hooked_vkGetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties *pProperties) {
-    if (orig_vkGetPhysicalDeviceProperties) {
-        orig_vkGetPhysicalDeviceProperties(physicalDevice, pProperties);
+void hooked_vkGetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties *pProperties) {
+    auto fn = s_orig_vkGetPhysicalDeviceProperties.load(std::memory_order_acquire);
+    if (!fn)
+        fn = orig_vkGetPhysicalDeviceProperties_sym;
+    if (fn) {
+        fn(physicalDevice, pProperties);
     }
     apply_spoof_to_vk_properties(pProperties);
 }
 
-static void hooked_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *pProperties) {
-    if (orig_vkGetPhysicalDeviceProperties2) {
-        orig_vkGetPhysicalDeviceProperties2(physicalDevice, pProperties);
+void hooked_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *pProperties) {
+    auto fn = s_orig_vkGetPhysicalDeviceProperties2.load(std::memory_order_acquire);
+    if (!fn)
+        fn = orig_vkGetPhysicalDeviceProperties2_sym;
+    if (fn) {
+        fn(physicalDevice, pProperties);
     }
     if (pProperties) {
         apply_spoof_to_vk_properties(&pProperties->properties);
     }
 }
 
-static void hooked_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2KHR *pProperties) {
-    if (orig_vkGetPhysicalDeviceProperties2KHR) {
-        orig_vkGetPhysicalDeviceProperties2KHR(physicalDevice, pProperties);
+void hooked_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2KHR *pProperties) {
+    auto fn = s_orig_vkGetPhysicalDeviceProperties2KHR.load(std::memory_order_acquire);
+    if (!fn)
+        fn = orig_vkGetPhysicalDeviceProperties2KHR_sym;
+    if (fn) {
+        fn(physicalDevice, pProperties);
     }
     if (pProperties) {
         apply_spoof_to_vk_properties(&pProperties->properties);
     }
 }
 
-static PFN_vkVoidFunction hooked_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
-    if (pName) {
-        if (strcmp(pName, "vkGetPhysicalDeviceProperties") == 0) {
-            return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties);
-        }
-        if (strcmp(pName, "vkGetPhysicalDeviceProperties2") == 0) {
-            return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties2);
-        }
-        if (strcmp(pName, "vkGetPhysicalDeviceProperties2KHR") == 0) {
-            return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties2KHR);
-        }
-    }
-    if (orig_vkGetInstanceProcAddr) {
-        return orig_vkGetInstanceProcAddr(instance, pName);
-    }
-    return nullptr;
+PFN_vkVoidFunction intercept_vkGetPhysicalDeviceProperties(PFN_vkVoidFunction real_fn) {
+    if (!real_fn)
+        return nullptr;
+    VkGetPhysDevPropsFn expected = nullptr;
+    s_orig_vkGetPhysicalDeviceProperties.compare_exchange_strong(
+        expected, reinterpret_cast<VkGetPhysDevPropsFn>(real_fn), std::memory_order_acq_rel);
+    return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties);
 }
 
-static int hooked___system_property_get(const char *name, char *value) {
+PFN_vkVoidFunction intercept_vkGetPhysicalDeviceProperties2(PFN_vkVoidFunction real_fn) {
+    if (!real_fn)
+        return nullptr;
+    VkGetPhysDevProps2Fn expected = nullptr;
+    s_orig_vkGetPhysicalDeviceProperties2.compare_exchange_strong(
+        expected, reinterpret_cast<VkGetPhysDevProps2Fn>(real_fn), std::memory_order_acq_rel);
+    return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties2);
+}
+
+PFN_vkVoidFunction intercept_vkGetPhysicalDeviceProperties2KHR(PFN_vkVoidFunction real_fn) {
+    if (!real_fn)
+        return nullptr;
+    VkGetPhysDevProps2KhrFn expected = nullptr;
+    s_orig_vkGetPhysicalDeviceProperties2KHR.compare_exchange_strong(
+        expected, reinterpret_cast<VkGetPhysDevProps2KhrFn>(real_fn), std::memory_order_acq_rel);
+    return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties2KHR);
+}
+
+int hooked___system_property_get(const char *name, char *value) {
     const auto &cfg = GpuSpoofController::instance().get_config();
     if (cfg.enabled && name && value) {
         if (strcmp(name, "ro.product.model") == 0 && cfg.device_model[0] != '\0') {
@@ -156,6 +198,8 @@ static int hooked___system_property_get(const char *name, char *value) {
     return 0;
 }
 
+} // namespace
+
 GpuSpoofController &GpuSpoofController::instance() {
     static GpuSpoofController ctrl;
     return ctrl;
@@ -166,78 +210,64 @@ bool GpuSpoofController::init(const AppConfig &config) {
     return true;
 }
 
-static void hook_target_symbol(void *handle, const char *libname, const char *symbol, void *proxy, void **orig) {
-    void *sym = handle ? dlsym(handle, symbol) : nullptr;
-    void *stub = nullptr;
-    if (sym) {
-        stub = shadowhook_hook_sym_addr(sym, proxy, orig);
-    } else {
-        stub = shadowhook_hook_sym_name(libname, symbol, proxy, orig);
-    }
-    if (stub) {
-        LOGD("hooked %s in %s successfully", symbol, libname);
-    } else {
-        int err = shadowhook_get_errno();
-        LOGW("failed to hook %s in %s: err %d (%s)", symbol, libname, err, shadowhook_to_errmsg(err));
-    }
-}
-
 void GpuSpoofController::install_hooks() {
     if (hooks_installed_)
         return;
     hooks_installed_ = true;
 
-    shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
+    auto &reg = HookRegistry::instance();
     LOGI("installing GPU and device spoofing hooks");
 
-    void *gles2_handle = dlopen("libGLESv2.so", RTLD_NOW);
-    void *gles3_handle = dlopen("libGLESv3.so", RTLD_NOW);
-    void *gles1_handle = dlopen("libGLESv1_CM.so", RTLD_NOW);
-    void *vk_handle = dlopen("libvulkan.so", RTLD_NOW);
-    void *libc_handle = dlopen("libc.so", RTLD_NOW);
+    reg.hook_symbol("libGLESv2.so", "glGetString",
+                    reinterpret_cast<void *>(hooked_gles2_glGetString),
+                    reinterpret_cast<void **>(&orig_gles2_glGetString));
+    reg.hook_symbol("libGLESv2.so", "glGetStringi",
+                    reinterpret_cast<void *>(hooked_gles2_glGetStringi),
+                    reinterpret_cast<void **>(&orig_gles2_glGetStringi));
 
-    hook_target_symbol(gles2_handle, "libGLESv2.so", "glGetString",
-                       reinterpret_cast<void *>(hooked_glGetString),
-                       reinterpret_cast<void **>(&orig_glGetString));
+    reg.hook_symbol("libGLESv3.so", "glGetString",
+                    reinterpret_cast<void *>(hooked_gles3_glGetString),
+                    reinterpret_cast<void **>(&orig_gles3_glGetString));
+    reg.hook_symbol("libGLESv3.so", "glGetStringi",
+                    reinterpret_cast<void *>(hooked_gles3_glGetStringi),
+                    reinterpret_cast<void **>(&orig_gles3_glGetStringi));
 
-    hook_target_symbol(gles2_handle, "libGLESv2.so", "glGetStringi",
-                       reinterpret_cast<void *>(hooked_glGetStringi),
-                       reinterpret_cast<void **>(&orig_glGetStringi));
+    reg.hook_symbol("libGLESv1_CM.so", "glGetString",
+                    reinterpret_cast<void *>(hooked_gles1_glGetString),
+                    reinterpret_cast<void **>(&orig_gles1_glGetString));
 
-    if (gles3_handle) {
-        hook_target_symbol(gles3_handle, "libGLESv3.so", "glGetString",
-                           reinterpret_cast<void *>(hooked_glGetString),
-                           reinterpret_cast<void **>(&orig_glGetString));
-        hook_target_symbol(gles3_handle, "libGLESv3.so", "glGetStringi",
-                           reinterpret_cast<void *>(hooked_glGetStringi),
-                           reinterpret_cast<void **>(&orig_glGetStringi));
+    if (reg.hook_symbol("libvulkan.so", "vkGetPhysicalDeviceProperties",
+                        reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties),
+                        reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties_sym))) {
+        if (orig_vkGetPhysicalDeviceProperties_sym) {
+            s_orig_vkGetPhysicalDeviceProperties.store(orig_vkGetPhysicalDeviceProperties_sym, std::memory_order_release);
+        }
     }
 
-    if (gles1_handle) {
-        hook_target_symbol(gles1_handle, "libGLESv1_CM.so", "glGetString",
-                           reinterpret_cast<void *>(hooked_glGetString),
-                           reinterpret_cast<void **>(&orig_glGetString));
+    if (reg.hook_symbol("libvulkan.so", "vkGetPhysicalDeviceProperties2",
+                        reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties2),
+                        reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2_sym))) {
+        if (orig_vkGetPhysicalDeviceProperties2_sym) {
+            s_orig_vkGetPhysicalDeviceProperties2.store(orig_vkGetPhysicalDeviceProperties2_sym, std::memory_order_release);
+        }
     }
 
-    hook_target_symbol(vk_handle, "libvulkan.so", "vkGetPhysicalDeviceProperties",
-                       reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties),
-                       reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties));
+    if (reg.hook_symbol("libvulkan.so", "vkGetPhysicalDeviceProperties2KHR",
+                        reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties2KHR),
+                        reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2KHR_sym))) {
+        if (orig_vkGetPhysicalDeviceProperties2KHR_sym) {
+            s_orig_vkGetPhysicalDeviceProperties2KHR.store(orig_vkGetPhysicalDeviceProperties2KHR_sym, std::memory_order_release);
+        }
+    }
 
-    hook_target_symbol(vk_handle, "libvulkan.so", "vkGetPhysicalDeviceProperties2",
-                       reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties2),
-                       reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2));
+    // dispatch through shared vkGetInstanceProcAddr hook to avoid UNIQUE mode collision
+    reg.register_vk_instance_proc_interceptor("vkGetPhysicalDeviceProperties", intercept_vkGetPhysicalDeviceProperties);
+    reg.register_vk_instance_proc_interceptor("vkGetPhysicalDeviceProperties2", intercept_vkGetPhysicalDeviceProperties2);
+    reg.register_vk_instance_proc_interceptor("vkGetPhysicalDeviceProperties2KHR", intercept_vkGetPhysicalDeviceProperties2KHR);
 
-    hook_target_symbol(vk_handle, "libvulkan.so", "vkGetPhysicalDeviceProperties2KHR",
-                       reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties2KHR),
-                       reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2KHR));
-
-    hook_target_symbol(vk_handle, "libvulkan.so", "vkGetInstanceProcAddr",
-                       reinterpret_cast<void *>(hooked_vkGetInstanceProcAddr),
-                       reinterpret_cast<void **>(&orig_vkGetInstanceProcAddr));
-
-    hook_target_symbol(libc_handle, "libc.so", "__system_property_get",
-                       reinterpret_cast<void *>(hooked___system_property_get),
-                       reinterpret_cast<void **>(&orig___system_property_get));
+    reg.hook_symbol("libc.so", "__system_property_get",
+                    reinterpret_cast<void *>(hooked___system_property_get),
+                    reinterpret_cast<void **>(&orig___system_property_get));
 }
 
 void GpuSpoofController::post_specialize() {
