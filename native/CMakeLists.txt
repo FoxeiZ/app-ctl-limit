@@ -21,10 +21,18 @@ target_include_directories(cjson_static PUBLIC thirdparty/cJSON)
 
 # official ByteDance ShadowHook static library
 set(SH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/shadowhook/shadowhook/src/main/cpp)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(SH_ARCH_DIR ${SH_DIR}/arch/arm64)
+elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
+    set(SH_ARCH_DIR ${SH_DIR}/arch/arm)
+else()
+    message(FATAL_ERROR "Unsupported ANDROID_ABI for ShadowHook: ${ANDROID_ABI}")
+endif()
+
 file(GLOB SH_SRC
     ${SH_DIR}/*.c
-    ${SH_DIR}/arch/arm64/*.c
-    ${SH_DIR}/arch/arm64/*.S
+    ${SH_ARCH_DIR}/*.c
+    ${SH_ARCH_DIR}/*.S
     ${SH_DIR}/common/*.c
     ${SH_DIR}/third_party/*/*.c
 )
@@ -36,7 +44,7 @@ target_include_directories(shadowhook_static PUBLIC
 )
 target_include_directories(shadowhook_static PRIVATE
     ${SH_DIR}
-    ${SH_DIR}/arch/arm64
+    ${SH_ARCH_DIR}
     ${SH_DIR}/common
     ${SH_DIR}/third_party/xdl
     ${SH_DIR}/third_party/bsd
@@ -70,6 +78,7 @@ add_library(${MODULE_NAME} SHARED
     app/resolution_controller.cpp
     app/texture_controller.cpp
 )
+target_compile_definitions(${MODULE_NAME} PRIVATE ZYGISK_THROTTLER_DEBUG=$<IF:$<CONFIG:Debug>,1,0>)
 target_link_libraries(${MODULE_NAME} PRIVATE shadowhook_static cjson_static log EGL vulkan dl)
 strip_and_move(${MODULE_NAME})
 
