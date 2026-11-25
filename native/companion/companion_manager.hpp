@@ -6,6 +6,7 @@
 #include "cgroup_subsystem.hpp"
 #include "cpuset_subsystem.hpp"
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace throttler {
@@ -21,7 +22,7 @@ private:
     CompanionManager();
 
     std::vector<std::unique_ptr<IRootSubsystem>> subsystems_;
-    bool initialized_ = false;
+    std::once_flag init_flag_;
 
     void handle_check_app(int fd, const IpcHeader &hdr);
     void handle_apply_root(int fd, const IpcHeader &hdr);

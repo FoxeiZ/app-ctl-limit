@@ -1,12 +1,14 @@
 #include "app_manager.hpp"
+#include "../ipc_io.hpp"
 #include "affinity_controller.hpp"
 #include "fps_limiter_controller.hpp"
 #include "fps_overlay_controller.hpp"
 #include "gpu_spoof_controller.hpp"
 #include "graphics_hooks.hpp"
+#include "hook_registry.hpp"
+#include "jni_utils.hpp"
 #include "resolution_controller.hpp"
 #include "texture_controller.hpp"
-#include <shadowhook.h>
 
 #include <android/log.h>
 #include <cstring>
@@ -36,34 +38,9 @@ void AppManager::set_context(zygisk::Api *api, JNIEnv *env) {
     if (env) {
         JavaVM *jvm = nullptr;
         if (env->GetJavaVM(&jvm) == JNI_OK && jvm) {
-            FpsOverlayController::instance().set_jvm(jvm);
-            ResolutionController::instance().set_jvm(jvm);
+            jni_utils::set_jvm(jvm);
         }
     }
-}
-
-static bool read_all(int fd, void *buf, size_t len) {
-    uint8_t *p = static_cast<uint8_t *>(buf);
-    size_t total = 0;
-    while (total < len) {
-        ssize_t n = read(fd, p + total, len - total);
-        if (n <= 0)
-            return false;
-        total += n;
-    }
-    return true;
-}
-
-static bool write_all(int fd, const void *buf, size_t len) {
-    const uint8_t *p = static_cast<const uint8_t *>(buf);
-    size_t total = 0;
-    while (total < len) {
-        ssize_t n = write(fd, p + total, len - total);
-        if (n <= 0)
-            return false;
-        total += n;
-    }
-    return true;
 }
 
 bool AppManager::query_companion_config(const char *process_name) {
@@ -77,14 +54,14 @@ bool AppManager::query_companion_config(const char *process_name) {
     IpcCheckAppReq req { };
     strlcpy(req.package_name, process_name, sizeof(req.package_name));
 
-    if (!write_all(fd, &hdr, sizeof(hdr)) || !write_all(fd, &req, sizeof(req))) {
+    if (!write_exact(fd, &hdr, sizeof(hdr)) || !write_exact(fd, &req, sizeof(req))) {
         close(fd);
         return false;
     }
 
     IpcHeader resp_hdr { };
     IpcCheckAppResp resp { };
-    if (!read_all(fd, &resp_hdr, sizeof(resp_hdr)) || !read_all(fd, &resp, sizeof(resp))) {
+    if (!read_exact(fd, &resp_hdr, sizeof(resp_hdr)) || !read_exact(fd, &resp, sizeof(resp))) {
         close(fd);
         return false;
     }
@@ -160,14 +137,14 @@ bool AppManager::notify_companion_pid(int pid) {
     req.cpuset_enabled = active_config_.affinity.enabled ? 1 : 0;
     strlcpy(req.cpuset_cores, active_config_.affinity.cores_str, sizeof(req.cpuset_cores));
 
-    if (!write_all(fd, &hdr, sizeof(hdr)) || !write_all(fd, &req, sizeof(req))) {
+    if (!write_exact(fd, &hdr, sizeof(hdr)) || !write_exact(fd, &req, sizeof(req))) {
         close(fd);
         return false;
     }
 
     IpcHeader resp_hdr { };
     IpcApplyRootResp resp { };
-    if (read_all(fd, &resp_hdr, sizeof(resp_hdr)) && read_all(fd, &resp, sizeof(resp))) {
+    if (read_exact(fd, &resp_hdr, sizeof(resp_hdr)) && read_exact(fd, &resp, sizeof(resp))) {
         LOGI("companion root constraints applied: success=%u", resp.success);
     }
     close(fd);
@@ -213,7 +190,7 @@ void AppManager::on_post_specialize() {
     int pid = getpid();
     LOGI("running post_specialize for pid %d (%s)", pid, active_config_.package_name.c_str());
 
-    shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
+    HookRegistry::instance().init_shadowhook();
 
     for (auto &sub : subsystems_) {
         sub->post_specialize();

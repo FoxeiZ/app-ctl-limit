@@ -2,8 +2,9 @@
 #define ZYGISK_THROTTLER_CONFIG_HPP
 
 #include "types.hpp"
-#include <string>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <sys/stat.h>
 
 namespace throttler {
@@ -39,12 +40,13 @@ public:
     void set_app_config(const AppConfig &app_cfg);
     bool remove_app_config(const std::string &package_name);
 
-    const ThrottlerConfig &get_config() const { return config_; }
-    const AppConfig &get_defaults() const { return config_.defaults; }
-    void set_defaults(const AppConfig &defaults) { config_.defaults = defaults; }
+    ThrottlerConfig get_config() const;
+    AppConfig get_defaults() const;
+    void set_defaults(const AppConfig &defaults);
 
 private:
     ConfigManager() = default;
+    mutable std::mutex mutex_;
     time_t last_mtime_ = 0;
     ThrottlerConfig config_;
 };

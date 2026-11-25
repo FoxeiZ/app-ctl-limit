@@ -62,6 +62,8 @@ add_library(${MODULE_NAME} SHARED
     app/graphics_hooks.cpp
     app/app_manager.cpp
     app/hidden_api.cpp
+    app/jni_utils.cpp
+    app/hook_registry.cpp
     app/template_formatter.cpp
     app/fps_overlay_controller.cpp
     app/gpu_spoof_controller.cpp

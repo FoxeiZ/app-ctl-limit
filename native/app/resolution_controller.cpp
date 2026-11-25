@@ -1,8 +1,10 @@
 #include "resolution_controller.hpp"
-#include "resolution_hook_dex.hpp"
 #include "../config.hpp"
+#include "fps_limiter_controller.hpp"
+#include "hook_registry.hpp"
+#include "jni_utils.hpp"
+#include "resolution_hook_dex.hpp"
 #include "thirdparty/cJSON/cJSON.h"
-#include <shadowhook.h>
 
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -24,8 +26,11 @@
 
 namespace throttler {
 
+namespace {
+
 using SetBuffersGeometryFn = int32_t (*)(ANativeWindow *, int32_t, int32_t, int32_t);
 using GetDimensionFn = int32_t (*)(ANativeWindow *);
+using WindowRefFn = void (*)(ANativeWindow *);
 using EglCreateWindowSurfaceFn = EGLSurface (*)(EGLDisplay, EGLConfig, EGLNativeWindowType, const EGLint *);
 using EglQuerySurfaceFn = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint *);
 using ANativeWindowFromSurfaceFn = ANativeWindow *(*)(JNIEnv *, jobject);
@@ -35,42 +40,55 @@ using GlViewportFn = void (*)(GLint, GLint, GLsizei, GLsizei);
 using GlScissorFn = void (*)(GLint, GLint, GLsizei, GLsizei);
 using GlGetIntegervFn = void (*)(GLenum, GLint *);
 
-static SurfaceSetScalingModeFn s_surface_setScalingMode = nullptr;
+SurfaceSetScalingModeFn s_surface_setScalingMode = nullptr;
+WindowRefFn s_nw_acquire = nullptr;
+WindowRefFn s_nw_release = nullptr;
 
-static SetBuffersGeometryFn orig_nw_setBuffersGeometry = nullptr;
-static SetBuffersGeometryFn orig_android_setBuffersGeometry = nullptr;
+SetBuffersGeometryFn orig_nw_setBuffersGeometry = nullptr;
+SetBuffersGeometryFn orig_android_setBuffersGeometry = nullptr;
 
-static GetDimensionFn orig_nw_getWidth = nullptr;
-static GetDimensionFn orig_android_getWidth = nullptr;
+GetDimensionFn orig_nw_getWidth = nullptr;
+GetDimensionFn orig_android_getWidth = nullptr;
 
-static GetDimensionFn orig_nw_getHeight = nullptr;
-static GetDimensionFn orig_android_getHeight = nullptr;
+GetDimensionFn orig_nw_getHeight = nullptr;
+GetDimensionFn orig_android_getHeight = nullptr;
 
-static GetDimensionFn orig_nw_getFormat = nullptr;
-static GetDimensionFn orig_android_getFormat = nullptr;
+GetDimensionFn orig_nw_getFormat = nullptr;
+GetDimensionFn orig_android_getFormat = nullptr;
 
-static ANativeWindowFromSurfaceFn orig_nw_fromSurface = nullptr;
-static ANativeWindowFromSurfaceFn orig_android_fromSurface = nullptr;
+ANativeWindowFromSurfaceFn orig_nw_fromSurface = nullptr;
+ANativeWindowFromSurfaceFn orig_android_fromSurface = nullptr;
 
-static EglCreateWindowSurfaceFn orig_eglCreateWindowSurface = nullptr;
-static EglCreateWindowSurfaceFn orig_vendor_eglCreateWindowSurface = nullptr;
-static EglQuerySurfaceFn orig_eglQuerySurface = nullptr;
-static EglQuerySurfaceFn orig_vendor_eglQuerySurface = nullptr;
+EglCreateWindowSurfaceFn orig_eglCreateWindowSurface = nullptr;
+EglCreateWindowSurfaceFn orig_adreno_eglCreateWindowSurface = nullptr;
+EglCreateWindowSurfaceFn orig_mali_eglCreateWindowSurface = nullptr;
+EglQuerySurfaceFn orig_eglQuerySurface = nullptr;
+EglQuerySurfaceFn orig_adreno_eglQuerySurface = nullptr;
+EglQuerySurfaceFn orig_mali_eglQuerySurface = nullptr;
 
-static VkCreateAndroidSurfaceKHRFn orig_vkCreateAndroidSurfaceKHR = nullptr;
+VkCreateAndroidSurfaceKHRFn orig_vkCreateAndroidSurfaceKHR = nullptr;
 
-static GlViewportFn orig_glViewport = nullptr;
-static GlScissorFn orig_glScissor = nullptr;
-static GlGetIntegervFn orig_glGetIntegerv = nullptr;
+GlViewportFn orig_glViewport = nullptr;
+GlScissorFn orig_glScissor = nullptr;
+GlGetIntegervFn orig_glGetIntegerv = nullptr;
 
-static int32_t handle_setBuffersGeometry(ANativeWindow *window, int32_t width, int32_t height, int32_t format, SetBuffersGeometryFn orig_fn) {
-    const auto &cfg = ResolutionController::instance().get_config();
+void acquire_window_ref(ANativeWindow *window) {
+    if (window && s_nw_acquire) {
+        s_nw_acquire(window);
+    }
+}
+
+void release_window_ref(ANativeWindow *window) {
+    if (window && s_nw_release) {
+        s_nw_release(window);
+    }
+}
+
+int32_t handle_setBuffersGeometry(ANativeWindow *window, int32_t width, int32_t height, int32_t format, SetBuffersGeometryFn orig_fn) {
+    ResolutionConfig cfg = ResolutionController::instance().get_config();
     if (cfg.enabled && (cfg.mode == ResolutionMode::AUTO || cfg.mode == ResolutionMode::BUFFER)) {
         if (width <= 0 || height <= 0) {
-            if (orig_fn) {
-                return orig_fn(window, width, height, format);
-            }
-            return 0;
+            return orig_fn ? orig_fn(window, width, height, format) : 0;
         }
 
         // if dimensions already match target, pass through without re-scaling
@@ -78,10 +96,7 @@ static int32_t handle_setBuffersGeometry(ANativeWindow *window, int32_t width, i
             if (s_surface_setScalingMode) {
                 s_surface_setScalingMode(window, 1);
             }
-            if (orig_fn) {
-                return orig_fn(window, width, height, format);
-            }
-            return 0;
+            return orig_fn ? orig_fn(window, width, height, format) : 0;
         }
 
         // update original dimensions if incoming width is larger
@@ -115,60 +130,55 @@ static int32_t handle_setBuffersGeometry(ANativeWindow *window, int32_t width, i
             s_surface_setScalingMode(window, 1);
         }
 
-        if (orig_fn) {
-            return orig_fn(window, target_w, target_h, format);
-        }
+        return orig_fn ? orig_fn(window, target_w, target_h, format) : 0;
     }
 
-    if (orig_fn) {
-        return orig_fn(window, width, height, format);
-    }
-    return 0;
+    return orig_fn ? orig_fn(window, width, height, format) : 0;
 }
 
-static int32_t hooked_nw_ANativeWindow_setBuffersGeometry(ANativeWindow *window, int32_t width, int32_t height, int32_t format) {
+int32_t hooked_nw_ANativeWindow_setBuffersGeometry(ANativeWindow *window, int32_t width, int32_t height, int32_t format) {
     return handle_setBuffersGeometry(window, width, height, format, orig_nw_setBuffersGeometry);
 }
 
-static int32_t hooked_android_ANativeWindow_setBuffersGeometry(ANativeWindow *window, int32_t width, int32_t height, int32_t format) {
+int32_t hooked_android_ANativeWindow_setBuffersGeometry(ANativeWindow *window, int32_t width, int32_t height, int32_t format) {
     return handle_setBuffersGeometry(window, width, height, format, orig_android_setBuffersGeometry);
 }
 
-static int32_t handle_getWidth(ANativeWindow *window, GetDimensionFn orig_fn) {
+int32_t handle_getWidth(ANativeWindow *window, GetDimensionFn orig_fn) {
     int32_t real_w = orig_fn ? orig_fn(window) : 0;
-    const auto &cfg = ResolutionController::instance().get_config();
+    ResolutionConfig cfg = ResolutionController::instance().get_config();
     if (cfg.enabled && (cfg.mode == ResolutionMode::AUTO || cfg.mode == ResolutionMode::VIEWPORT) && real_w > 0) {
         return ResolutionController::instance().get_scaled_width(real_w);
     }
     return real_w;
 }
 
-static int32_t hooked_nw_ANativeWindow_getWidth(ANativeWindow *window) {
+int32_t hooked_nw_ANativeWindow_getWidth(ANativeWindow *window) {
     return handle_getWidth(window, orig_nw_getWidth);
 }
 
-static int32_t hooked_android_ANativeWindow_getWidth(ANativeWindow *window) {
+int32_t hooked_android_ANativeWindow_getWidth(ANativeWindow *window) {
     return handle_getWidth(window, orig_android_getWidth);
 }
 
-static int32_t handle_getHeight(ANativeWindow *window, GetDimensionFn orig_fn) {
+int32_t handle_getHeight(ANativeWindow *window, GetDimensionFn orig_fn) {
     int32_t real_h = orig_fn ? orig_fn(window) : 0;
-    const auto &cfg = ResolutionController::instance().get_config();
+    ResolutionConfig cfg = ResolutionController::instance().get_config();
     if (cfg.enabled && (cfg.mode == ResolutionMode::AUTO || cfg.mode == ResolutionMode::VIEWPORT) && real_h > 0) {
         return ResolutionController::instance().get_scaled_height(real_h);
     }
     return real_h;
 }
 
-static int32_t hooked_nw_ANativeWindow_getHeight(ANativeWindow *window) {
+int32_t hooked_nw_ANativeWindow_getHeight(ANativeWindow *window) {
     return handle_getHeight(window, orig_nw_getHeight);
 }
 
-static int32_t hooked_android_ANativeWindow_getHeight(ANativeWindow *window) {
+int32_t hooked_android_ANativeWindow_getHeight(ANativeWindow *window) {
     return handle_getHeight(window, orig_android_getHeight);
 }
 
-static ANativeWindow *handle_fromSurface(JNIEnv *env, jobject surface, ANativeWindowFromSurfaceFn orig_fn) {
+ANativeWindow *handle_fromSurface(JNIEnv *env, jobject surface, ANativeWindowFromSurfaceFn orig_fn) {
     ANativeWindow *win = orig_fn ? orig_fn(env, surface) : nullptr;
     if (win) {
         ResolutionController::instance().on_native_window_acquired(win);
@@ -176,38 +186,42 @@ static ANativeWindow *handle_fromSurface(JNIEnv *env, jobject surface, ANativeWi
     return win;
 }
 
-static ANativeWindow *hooked_nw_ANativeWindow_fromSurface(JNIEnv *env, jobject surface) {
+ANativeWindow *hooked_nw_ANativeWindow_fromSurface(JNIEnv *env, jobject surface) {
     return handle_fromSurface(env, surface, orig_nw_fromSurface);
 }
 
-static ANativeWindow *hooked_android_ANativeWindow_fromSurface(JNIEnv *env, jobject surface) {
+ANativeWindow *hooked_android_ANativeWindow_fromSurface(JNIEnv *env, jobject surface) {
     return handle_fromSurface(env, surface, orig_android_fromSurface);
 }
 
-static EGLSurface hooked_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, EGLNativeWindowType win, const EGLint *attrib_list) {
+EGLSurface hooked_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, EGLNativeWindowType win, const EGLint *attrib_list) {
     if (win) {
         ResolutionController::instance().on_native_window_acquired(static_cast<ANativeWindow *>(win));
     }
-    if (orig_eglCreateWindowSurface) {
-        return orig_eglCreateWindowSurface(dpy, config, win, attrib_list);
-    }
-    return EGL_NO_SURFACE;
+    return orig_eglCreateWindowSurface ? orig_eglCreateWindowSurface(dpy, config, win, attrib_list) : EGL_NO_SURFACE;
 }
 
-static EGLSurface hooked_vendor_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, EGLNativeWindowType win, const EGLint *attrib_list) {
+EGLSurface hooked_adreno_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, EGLNativeWindowType win, const EGLint *attrib_list) {
     if (win) {
         ResolutionController::instance().on_native_window_acquired(static_cast<ANativeWindow *>(win));
     }
-    if (orig_vendor_eglCreateWindowSurface) {
-        return orig_vendor_eglCreateWindowSurface(dpy, config, win, attrib_list);
+    if (orig_adreno_eglCreateWindowSurface) {
+        return orig_adreno_eglCreateWindowSurface(dpy, config, win, attrib_list);
     }
-    if (orig_eglCreateWindowSurface) {
-        return orig_eglCreateWindowSurface(dpy, config, win, attrib_list);
-    }
-    return EGL_NO_SURFACE;
+    return orig_eglCreateWindowSurface ? orig_eglCreateWindowSurface(dpy, config, win, attrib_list) : EGL_NO_SURFACE;
 }
 
-static EGLBoolean hooked_eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attribute, EGLint *value) {
+EGLSurface hooked_mali_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, EGLNativeWindowType win, const EGLint *attrib_list) {
+    if (win) {
+        ResolutionController::instance().on_native_window_acquired(static_cast<ANativeWindow *>(win));
+    }
+    if (orig_mali_eglCreateWindowSurface) {
+        return orig_mali_eglCreateWindowSurface(dpy, config, win, attrib_list);
+    }
+    return orig_eglCreateWindowSurface ? orig_eglCreateWindowSurface(dpy, config, win, attrib_list) : EGL_NO_SURFACE;
+}
+
+EGLBoolean hooked_eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attribute, EGLint *value) {
     EGLBoolean ret = orig_eglQuerySurface ? orig_eglQuerySurface(dpy, surf, attribute, value) : EGL_FALSE;
     if (ret && value) {
         ResolutionController::instance().filter_surface_query(attribute, value);
@@ -215,26 +229,32 @@ static EGLBoolean hooked_eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint
     return ret;
 }
 
-static EGLBoolean hooked_vendor_eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attribute, EGLint *value) {
-    EGLBoolean ret = orig_vendor_eglQuerySurface ? orig_vendor_eglQuerySurface(dpy, surf, attribute, value) : EGL_FALSE;
+EGLBoolean hooked_adreno_eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attribute, EGLint *value) {
+    EGLBoolean ret = orig_adreno_eglQuerySurface ? orig_adreno_eglQuerySurface(dpy, surf, attribute, value) : EGL_FALSE;
     if (ret && value) {
         ResolutionController::instance().filter_surface_query(attribute, value);
     }
     return ret;
 }
-static VkResult hooked_vkCreateAndroidSurfaceKHR(VkInstance instance, const VkAndroidSurfaceCreateInfoKHR *pCreateInfo,
-                                                 const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface) {
+
+EGLBoolean hooked_mali_eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attribute, EGLint *value) {
+    EGLBoolean ret = orig_mali_eglQuerySurface ? orig_mali_eglQuerySurface(dpy, surf, attribute, value) : EGL_FALSE;
+    if (ret && value) {
+        ResolutionController::instance().filter_surface_query(attribute, value);
+    }
+    return ret;
+}
+
+VkResult hooked_vkCreateAndroidSurfaceKHR(VkInstance instance, const VkAndroidSurfaceCreateInfoKHR *pCreateInfo,
+                                          const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface) {
     if (pCreateInfo && pCreateInfo->window) {
         ResolutionController::instance().on_native_window_acquired(pCreateInfo->window);
     }
-    if (orig_vkCreateAndroidSurfaceKHR) {
-        return orig_vkCreateAndroidSurfaceKHR(instance, pCreateInfo, pAllocator, pSurface);
-    }
-    return VK_SUCCESS;
+    return orig_vkCreateAndroidSurfaceKHR ? orig_vkCreateAndroidSurfaceKHR(instance, pCreateInfo, pAllocator, pSurface) : VK_SUCCESS;
 }
 
-static void hooked_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
-    const auto &cfg = ResolutionController::instance().get_config();
+void hooked_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+    ResolutionConfig cfg = ResolutionController::instance().get_config();
     if (cfg.enabled && cfg.mode == ResolutionMode::VIEWPORT) {
         GLint current_fbo = 0;
         if (orig_glGetIntegerv) {
@@ -254,8 +274,9 @@ static void hooked_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
                 GLsizei nw = static_cast<GLsizei>(width * sx);
                 GLsizei nh = static_cast<GLsizei>(height * sy);
 
-                static uint64_t s_vp_count = 0;
-                if (++s_vp_count <= 5 || s_vp_count % 120 == 0) {
+                static std::atomic<uint64_t> s_vp_count { 0 };
+                uint64_t c = s_vp_count.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (c <= 5 || c % 120 == 0) {
                     LOGI("glViewport clamped FBO 0: (%d,%d %dx%d) -> (%d,%d %dx%d)",
                          x, y, width, height, nx, ny, nw, nh);
                 }
@@ -271,8 +292,8 @@ static void hooked_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
     }
 }
 
-static void hooked_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
-    const auto &cfg = ResolutionController::instance().get_config();
+void hooked_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+    ResolutionConfig cfg = ResolutionController::instance().get_config();
     if (cfg.enabled && cfg.mode == ResolutionMode::VIEWPORT) {
         GLint current_fbo = 0;
         if (orig_glGetIntegerv) {
@@ -312,26 +333,28 @@ struct AndroidRect {
 };
 
 using SetDestinationFrameFn = void *(*)(void *, const void *, const AndroidRect &);
-static SetDestinationFrameFn orig_setDestinationFrame = nullptr;
+SetDestinationFrameFn orig_setDestinationFrame = nullptr;
 
-static void *hooked_setDestinationFrame(void *this_ptr, const void *sc, const AndroidRect &dst) {
+void *hooked_setDestinationFrame(void *this_ptr, const void *sc, const AndroidRect &dst) {
     int32_t w = dst.right - dst.left;
     int32_t h = dst.bottom - dst.top;
+    ResolutionConfig cfg = ResolutionController::instance().get_config();
+
     if (w > 0 && h > 0) {
-        const auto &cfg = ResolutionController::instance().get_config();
         int32_t scaled_w = ResolutionController::instance().get_active_width();
         int32_t scaled_h = ResolutionController::instance().get_active_height();
         if (!cfg.enabled || (scaled_w > 0 && (w > scaled_w || h > scaled_h))) {
             ResolutionController::instance().record_max_dimensions(w, h);
         }
     }
-    const auto &cfg = ResolutionController::instance().get_config();
+
     if (cfg.enabled && (cfg.mode == ResolutionMode::AUTO || cfg.mode == ResolutionMode::BUFFER)) {
         int32_t orig_w = ResolutionController::instance().get_orig_width();
         int32_t orig_h = ResolutionController::instance().get_orig_height();
         if (orig_w > 0 && orig_h > 0 && w > 0 && h > 0 && (w < orig_w || h < orig_h)) {
-            static uint64_t s_log_count = 0;
-            if (++s_log_count <= 5 || s_log_count % 60 == 0) {
+            static std::atomic<uint64_t> s_log_count { 0 };
+            uint64_t c = s_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (c <= 5 || c % 60 == 0) {
                 LOGI("BLAST setDestinationFrame: intercepted [%d,%d - %d,%d] (%dx%d) -> expanded to [%d,%d - %d,%d] (%dx%d)",
                      dst.left, dst.top, dst.right, dst.bottom, w, h,
                      dst.left, dst.top, dst.left + orig_w, dst.top + orig_h, orig_w, orig_h);
@@ -342,18 +365,15 @@ static void *hooked_setDestinationFrame(void *this_ptr, const void *sc, const An
             }
         }
     }
-    if (orig_setDestinationFrame) {
-        return orig_setDestinationFrame(this_ptr, sc, dst);
-    }
-    return this_ptr;
+    return orig_setDestinationFrame ? orig_setDestinationFrame(this_ptr, sc, dst) : this_ptr;
 }
 
 using BbqCtorFn = void (*)(void *, const void *, bool);
-static BbqCtorFn orig_bbq_ctor_c1 = nullptr;
-static BbqCtorFn orig_bbq_ctor_c2 = nullptr;
+BbqCtorFn orig_bbq_ctor_c1 = nullptr;
+BbqCtorFn orig_bbq_ctor_c2 = nullptr;
 
-static void hooked_bbq_ctor_c1(void *this_ptr, const void *name, bool updateDestinationFrame) {
-    const auto &cfg = ResolutionController::instance().get_config();
+void hooked_bbq_ctor_c1(void *this_ptr, const void *name, bool updateDestinationFrame) {
+    ResolutionConfig cfg = ResolutionController::instance().get_config();
     bool should_update = cfg.enabled ? true : updateDestinationFrame;
     LOGI("BLASTBufferQueue C1 ctor: this=%p, updateDestinationFrame=%d -> %d",
          this_ptr, updateDestinationFrame ? 1 : 0, should_update ? 1 : 0);
@@ -362,8 +382,8 @@ static void hooked_bbq_ctor_c1(void *this_ptr, const void *name, bool updateDest
     }
 }
 
-static void hooked_bbq_ctor_c2(void *this_ptr, const void *name, bool updateDestinationFrame) {
-    const auto &cfg = ResolutionController::instance().get_config();
+void hooked_bbq_ctor_c2(void *this_ptr, const void *name, bool updateDestinationFrame) {
+    ResolutionConfig cfg = ResolutionController::instance().get_config();
     bool should_update = cfg.enabled ? true : updateDestinationFrame;
     LOGI("BLASTBufferQueue C2 ctor: this=%p, updateDestinationFrame=%d -> %d",
          this_ptr, updateDestinationFrame ? 1 : 0, should_update ? 1 : 0);
@@ -373,11 +393,11 @@ static void hooked_bbq_ctor_c2(void *this_ptr, const void *name, bool updateDest
 }
 
 using BbqUpdateFn = void (*)(void *, const void *, uint32_t, uint32_t, int32_t);
-static BbqUpdateFn orig_bbq_update = nullptr;
+BbqUpdateFn orig_bbq_update = nullptr;
 
-static void hooked_bbq_update(void *this_ptr, const void *sc, uint32_t width, uint32_t height, int32_t format) {
+void hooked_bbq_update(void *this_ptr, const void *sc, uint32_t width, uint32_t height, int32_t format) {
     if (width > 0 && height > 0) {
-        ResolutionController::instance().record_max_dimensions(width, height);
+        ResolutionController::instance().record_max_dimensions(static_cast<int32_t>(width), static_cast<int32_t>(height));
     }
     LOGI("BLASTBufferQueue update: %ux%u (format=%d)", width, height, format);
     if (orig_bbq_update) {
@@ -385,18 +405,32 @@ static void hooked_bbq_update(void *this_ptr, const void *sc, uint32_t width, ui
     }
 }
 
+} // namespace
+
 ResolutionController &ResolutionController::instance() {
     static ResolutionController ctrl;
     return ctrl;
 }
 
 bool ResolutionController::init(const AppConfig &config) {
+    std::lock_guard<std::mutex> lock(mutex_);
     config_ = config.resolution;
+    enabled_.store(config_.enabled, std::memory_order_release);
     package_name_ = config.package_name;
     return true;
 }
 
-int32_t ResolutionController::get_scaled_width(int32_t base_width) const {
+ResolutionConfig ResolutionController::get_config() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return config_;
+}
+
+ResolutionMode ResolutionController::get_mode() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return config_.mode;
+}
+
+int32_t ResolutionController::get_scaled_width_locked(int32_t base_width) const {
     if (!config_.enabled)
         return base_width;
     if (config_.fixed_width > 0)
@@ -408,7 +442,7 @@ int32_t ResolutionController::get_scaled_width(int32_t base_width) const {
     return base;
 }
 
-int32_t ResolutionController::get_scaled_height(int32_t base_height) const {
+int32_t ResolutionController::get_scaled_height_locked(int32_t base_height) const {
     if (!config_.enabled)
         return base_height;
     if (config_.fixed_height > 0)
@@ -420,20 +454,67 @@ int32_t ResolutionController::get_scaled_height(int32_t base_height) const {
     return base;
 }
 
+int32_t ResolutionController::get_scaled_width(int32_t base_width) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return get_scaled_width_locked(base_width);
+}
+
+int32_t ResolutionController::get_scaled_height(int32_t base_height) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return get_scaled_height_locked(base_height);
+}
+
+int32_t ResolutionController::get_orig_width() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return orig_w_;
+}
+
+int32_t ResolutionController::get_orig_height() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return orig_h_;
+}
+
+void ResolutionController::record_max_dimensions(int32_t w, int32_t h) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (w > orig_w_)
+        orig_w_ = w;
+    if (h > orig_h_)
+        orig_h_ = h;
+}
+
 void ResolutionController::set_active_dimensions(int32_t w, int32_t h) {
+    std::lock_guard<std::mutex> lock(mutex_);
     scaled_w_ = w;
     scaled_h_ = h;
 }
 
+int32_t ResolutionController::get_active_width() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return scaled_w_ > 0 ? scaled_w_ : orig_w_;
+}
+
+int32_t ResolutionController::get_active_height() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return scaled_h_ > 0 ? scaled_h_ : orig_h_;
+}
+
+bool ResolutionController::is_target_dimension(int32_t w, int32_t h) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (scaled_w_ > 0 && w == scaled_w_ && scaled_h_ > 0 && h == scaled_h_);
+}
+
 void ResolutionController::filter_surface_query(int32_t attribute, int32_t *value) {
-    if (!config_.enabled || !value)
+    if (!value)
+        return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!config_.enabled)
         return;
     if (attribute == EGL_WIDTH) {
-        int32_t target_w = get_scaled_width(*value);
+        int32_t target_w = get_scaled_width_locked(*value);
         if (target_w > 0)
             *value = target_w;
     } else if (attribute == EGL_HEIGHT) {
-        int32_t target_h = get_scaled_height(*value);
+        int32_t target_h = get_scaled_height_locked(*value);
         if (target_h > 0)
             *value = target_h;
     }
@@ -460,28 +541,47 @@ void ResolutionController::apply_buffer_geometry(ANativeWindow *window, int32_t 
 void ResolutionController::on_native_window_acquired(ANativeWindow *window) {
     if (!window)
         return;
-    active_window_.store(window, std::memory_order_release);
 
     int32_t query_w = orig_nw_getWidth ? orig_nw_getWidth(window) : (orig_android_getWidth ? orig_android_getWidth(window) : 0);
     int32_t query_h = orig_nw_getHeight ? orig_nw_getHeight(window) : (orig_android_getHeight ? orig_android_getHeight(window) : 0);
     int32_t query_fmt = orig_nw_getFormat ? orig_nw_getFormat(window) : (orig_android_getFormat ? orig_android_getFormat(window) : 0);
 
-    if (query_w > 0 && query_h > 0 && orig_w_ == 0) {
-        orig_w_ = query_w;
-        orig_h_ = query_h;
-        format_ = query_fmt;
-        LOGI("native window acquired: %p, base dimensions %dx%d, format=%d",
-             window, orig_w_, orig_h_, format_);
+    bool should_apply = false;
+    int32_t target_w = 0;
+    int32_t target_h = 0;
+    int32_t apply_fmt = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (active_window_ != window) {
+            // hold an explicit reference so window stays valid across live reloads
+            acquire_window_ref(window);
+            release_window_ref(active_window_);
+            active_window_ = window;
+        }
+
+        if (query_w > 0 && query_h > 0 && orig_w_ == 0) {
+            orig_w_ = query_w;
+            orig_h_ = query_h;
+            format_ = query_fmt;
+            LOGI("native window acquired: %p, base dimensions %dx%d, format=%d",
+                 window, orig_w_, orig_h_, format_);
+        }
+
+        if (config_.enabled && (config_.mode == ResolutionMode::AUTO || config_.mode == ResolutionMode::BUFFER) && (orig_w_ > 0 || query_w > 0)) {
+            int32_t base_w = (orig_w_ > 0) ? orig_w_ : query_w;
+            int32_t base_h = (orig_h_ > 0) ? orig_h_ : query_h;
+            target_w = get_scaled_width_locked(base_w);
+            target_h = get_scaled_height_locked(base_h);
+            scaled_w_ = target_w;
+            scaled_h_ = target_h;
+            apply_fmt = format_;
+            should_apply = true;
+        }
     }
 
-    if (config_.enabled && (config_.mode == ResolutionMode::AUTO || config_.mode == ResolutionMode::BUFFER) && (orig_w_ > 0 || query_w > 0)) {
-        int32_t base_w = (orig_w_ > 0) ? orig_w_ : query_w;
-        int32_t base_h = (orig_h_ > 0) ? orig_h_ : query_h;
-        int32_t target_w = get_scaled_width(base_w);
-        int32_t target_h = get_scaled_height(base_h);
-        scaled_w_ = target_w;
-        scaled_h_ = target_h;
-        apply_buffer_geometry(window, target_w, target_h, format_);
+    if (should_apply) {
+        apply_buffer_geometry(window, target_w, target_h, apply_fmt);
     }
 }
 
@@ -490,10 +590,16 @@ void ResolutionController::schedule_reload() {
 }
 
 void ResolutionController::reload_config_from_file() {
-    std::string path = "/data/data/" + package_name_ + "/cache/throttler_overlay.json";
+    std::string pkg;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pkg = package_name_;
+    }
+
+    std::string path = "/data/data/" + pkg + "/cache/throttler_overlay.json";
     std::ifstream f(path);
     if (!f.is_open()) {
-        path = "/data/user/0/" + package_name_ + "/cache/throttler_overlay.json";
+        path = "/data/user/0/" + pkg + "/cache/throttler_overlay.json";
         f.open(path);
     }
     if (!f.is_open())
@@ -507,11 +613,19 @@ void ResolutionController::reload_config_from_file() {
     if (!root)
         return;
 
+    ANativeWindow *win_to_update = nullptr;
+    int32_t target_w = 0;
+    int32_t target_h = 0;
+    int32_t apply_fmt = 0;
+
     cJSON *res_obj = cJSON_GetObjectItem(root, "resolution");
     if (res_obj) {
+        std::lock_guard<std::mutex> lock(mutex_);
         cJSON *en = cJSON_GetObjectItem(res_obj, "enabled");
-        if (en)
+        if (en) {
             config_.enabled = cJSON_IsTrue(en);
+            enabled_.store(config_.enabled, std::memory_order_release);
+        }
 
         cJSON *sc = cJSON_GetObjectItem(res_obj, "scale");
         if (sc && cJSON_IsNumber(sc))
@@ -532,103 +646,41 @@ void ResolutionController::reload_config_from_file() {
         LOGI("live reloaded resolution config: enabled=%d, scale=%.2f, fixed=%dx%d, mode=%d",
              config_.enabled ? 1 : 0, config_.scale, config_.fixed_width, config_.fixed_height, static_cast<int>(config_.mode));
 
-        res_dirty_.store(true, std::memory_order_release);
+        if (hooks_installed_) {
+            res_dirty_.store(true, std::memory_order_release);
+        }
 
-        ANativeWindow *win = active_window_.load(std::memory_order_acquire);
-        if (win && orig_w_ > 0 && orig_h_ > 0) {
-            int32_t target_w = get_scaled_width(orig_w_);
-            int32_t target_h = get_scaled_height(orig_h_);
+        if (active_window_ && orig_w_ > 0 && orig_h_ > 0) {
+            target_w = get_scaled_width_locked(orig_w_);
+            target_h = get_scaled_height_locked(orig_h_);
             scaled_w_ = target_w;
             scaled_h_ = target_h;
-            apply_buffer_geometry(win, target_w, target_h, format_);
+            apply_fmt = format_;
+            acquire_window_ref(active_window_);
+            win_to_update = active_window_;
         }
     }
     cJSON_Delete(root);
-}
 
-JNIEnv *ResolutionController::get_jni_env() {
-    if (!jvm_)
-        return nullptr;
-    JNIEnv *env = nullptr;
-    jint res = jvm_->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
-    if (res == JNI_EDETACHED) {
-        if (jvm_->AttachCurrentThread(&env, nullptr) != JNI_OK) {
-            return nullptr;
-        }
+    if (win_to_update) {
+        apply_buffer_geometry(win_to_update, target_w, target_h, apply_fmt);
+        release_window_ref(win_to_update);
     }
-    return env;
 }
 
-bool ResolutionController::load_dex_class(JNIEnv *env) {
+bool ResolutionController::load_dex_class_locked(JNIEnv *env) {
     if (dex_loaded_ && hook_class_)
         return true;
 
-    jclass bb_cls = env->FindClass("java/nio/ByteBuffer");
-    if (!bb_cls)
-        return false;
-    jmethodID alloc_mid = env->GetStaticMethodID(bb_cls, "allocateDirect", "(I)Ljava/nio/ByteBuffer;");
-    jobject bb = env->CallStaticObjectMethod(bb_cls, alloc_mid, static_cast<jint>(sizeof(g_resolution_hook_dex)));
-    if (!bb)
+    jclass cls = jni_utils::load_in_memory_dex_class(
+        env, g_resolution_hook_dex, sizeof(g_resolution_hook_dex), "throttler.ResolutionHook");
+    if (!cls)
         return false;
 
-    void *addr = env->GetDirectBufferAddress(bb);
-    if (!addr) {
-        env->DeleteLocalRef(bb);
-        return false;
-    }
-    memcpy(addr, g_resolution_hook_dex, sizeof(g_resolution_hook_dex));
-
-    // get app classloader as parent
-    jobject parent_loader = nullptr;
-    jclass at_cls = env->FindClass("android/app/ActivityThread");
-    if (at_cls) {
-        jmethodID cur_app_mid = env->GetStaticMethodID(at_cls, "currentApplication", "()Landroid/app/Application;");
-        if (cur_app_mid) {
-            jobject app = env->CallStaticObjectMethod(at_cls, cur_app_mid);
-            if (app) {
-                jclass app_cls = env->GetObjectClass(app);
-                jmethodID get_cl_mid = env->GetMethodID(app_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
-                if (get_cl_mid) {
-                    parent_loader = env->CallObjectMethod(app, get_cl_mid);
-                }
-                env->DeleteLocalRef(app);
-            }
-        }
-    }
-
-    jclass dex_loader_cls = env->FindClass("dalvik/system/InMemoryDexClassLoader");
-    if (!dex_loader_cls) {
-        env->DeleteLocalRef(bb);
-        return false;
-    }
-
-    jmethodID ctor = env->GetMethodID(dex_loader_cls, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
-    jobject dex_loader = env->NewObject(dex_loader_cls, ctor, bb, parent_loader);
-    env->DeleteLocalRef(bb);
-    if (parent_loader)
-        env->DeleteLocalRef(parent_loader);
-    if (!dex_loader)
-        return false;
-
-    jmethodID load_class_mid = env->GetMethodID(dex_loader_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-    jstring cls_name = env->NewStringUTF("throttler.ResolutionHook");
-    jobject cls = env->CallObjectMethod(dex_loader, load_class_mid, cls_name);
-    env->DeleteLocalRef(cls_name);
-    env->DeleteLocalRef(dex_loader);
-
-    if (!cls || env->ExceptionCheck()) {
-        env->ExceptionClear();
-        LOGE("failed to load throttler.ResolutionHook from in-memory DEX");
-        return false;
-    }
-
-    hook_class_ = static_cast<jclass>(env->NewGlobalRef(cls));
-    env->DeleteLocalRef(cls);
-
+    hook_class_ = cls;
     apply_resolution_mid_ = env->GetStaticMethodID(hook_class_, "applyResolutionScale",
                                                    "(Landroid/app/Activity;ZFII)V");
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
+    if (jni_utils::clear_if_exception(env, "ResolutionHook.applyResolutionScale mid")) {
         LOGE("failed to get applyResolutionScale method ID in throttler.ResolutionHook");
     }
 
@@ -637,89 +689,7 @@ bool ResolutionController::load_dex_class(JNIEnv *env) {
     return dex_loaded_;
 }
 
-jobject ResolutionController::get_foreground_activity(JNIEnv *env) {
-    jclass at_cls = env->FindClass("android/app/ActivityThread");
-    if (!at_cls)
-        return nullptr;
-
-    jmethodID cat_mid = env->GetStaticMethodID(at_cls, "currentActivityThread", "()Landroid/app/ActivityThread;");
-    if (!cat_mid)
-        return nullptr;
-
-    jobject at_obj = env->CallStaticObjectMethod(at_cls, cat_mid);
-    if (!at_obj)
-        return nullptr;
-
-    jfieldID m_act_fid = env->GetFieldID(at_cls, "mActivities", "Landroid/util/ArrayMap;");
-    if (!m_act_fid) {
-        env->DeleteLocalRef(at_obj);
-        return nullptr;
-    }
-
-    jobject m_act_map = env->GetObjectField(at_obj, m_act_fid);
-    env->DeleteLocalRef(at_obj);
-    if (!m_act_map)
-        return nullptr;
-
-    jclass map_cls = env->FindClass("android/util/ArrayMap");
-    jmethodID val_mid = env->GetMethodID(map_cls, "values", "()Ljava/util/Collection;");
-    if (!val_mid) {
-        env->DeleteLocalRef(m_act_map);
-        return nullptr;
-    }
-
-    jobject col = env->CallObjectMethod(m_act_map, val_mid);
-    env->DeleteLocalRef(m_act_map);
-    if (!col)
-        return nullptr;
-
-    jclass col_cls = env->FindClass("java/util/Collection");
-    jmethodID to_array_mid = env->GetMethodID(col_cls, "toArray", "()[Ljava/lang/Object;");
-    if (!to_array_mid) {
-        env->DeleteLocalRef(col);
-        return nullptr;
-    }
-
-    jobjectArray records = static_cast<jobjectArray>(env->CallObjectMethod(col, to_array_mid));
-    env->DeleteLocalRef(col);
-    if (!records)
-        return nullptr;
-
-    jsize len = env->GetArrayLength(records);
-    jobject fallback_act = nullptr;
-
-    for (jsize i = 0; i < len; ++i) {
-        jobject rec = env->GetObjectArrayElement(records, i);
-        if (!rec)
-            continue;
-
-        jclass rec_cls = env->GetObjectClass(rec);
-        jfieldID paused_fid = env->GetFieldID(rec_cls, "paused", "Z");
-        jboolean paused = paused_fid ? env->GetBooleanField(rec, paused_fid) : JNI_TRUE;
-
-        jfieldID act_fid = env->GetFieldID(rec_cls, "activity", "Landroid/app/Activity;");
-        jobject act = act_fid ? env->GetObjectField(rec, act_fid) : nullptr;
-        env->DeleteLocalRef(rec);
-
-        if (act) {
-            if (!paused) {
-                env->DeleteLocalRef(records);
-                if (fallback_act)
-                    env->DeleteLocalRef(fallback_act);
-                return act;
-            }
-            if (!fallback_act) {
-                fallback_act = act;
-            } else {
-                env->DeleteLocalRef(act);
-            }
-        }
-    }
-    env->DeleteLocalRef(records);
-    return fallback_act;
-}
-
-void ResolutionController::apply_resolution_to_activity(JNIEnv *env, jobject activity) {
+void ResolutionController::apply_resolution_to_activity_locked(JNIEnv *env, jobject activity) {
     if (!env || !activity || !hook_class_ || !apply_resolution_mid_)
         return;
     env->CallStaticVoidMethod(hook_class_, apply_resolution_mid_, activity,
@@ -727,42 +697,27 @@ void ResolutionController::apply_resolution_to_activity(JNIEnv *env, jobject act
                               static_cast<jfloat>(config_.scale),
                               static_cast<jint>(config_.fixed_width),
                               static_cast<jint>(config_.fixed_height));
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-    }
+    jni_utils::clear_if_exception(env, "ResolutionHook.applyResolutionScale");
     LOGI("applied Java SurfaceHolder resolution scale: enabled=%d, scale=%.2f, fixed=%dx%d",
          config_.enabled ? 1 : 0, config_.scale, config_.fixed_width, config_.fixed_height);
 }
 
 void ResolutionController::on_frame() {
-    if (reload_needed_.exchange(false, std::memory_order_acq_rel)) {
+    if (consume_resolution_reload_flag() || reload_needed_.exchange(false, std::memory_order_acq_rel)) {
         reload_config_from_file();
     }
     if (res_dirty_.exchange(false, std::memory_order_acq_rel)) {
-        JNIEnv *env = get_jni_env();
-        if (env && load_dex_class(env)) {
-            jobject act = get_foreground_activity(env);
+        JNIEnv *env = jni_utils::get_jni_env();
+        if (!env)
+            return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (load_dex_class_locked(env)) {
+            jobject act = jni_utils::get_foreground_activity(env);
             if (act) {
-                apply_resolution_to_activity(env, act);
+                apply_resolution_to_activity_locked(env, act);
                 env->DeleteLocalRef(act);
             }
         }
-    }
-}
-
-static void hook_sym(void *handle, const char *libname, const char *sym, void *proxy, void **orig) {
-    void *addr = handle ? dlsym(handle, sym) : nullptr;
-    void *stub = nullptr;
-    if (addr) {
-        stub = shadowhook_hook_sym_addr(addr, proxy, orig);
-    } else {
-        stub = shadowhook_hook_sym_name(libname, sym, proxy, orig);
-    }
-    if (stub) {
-        LOGD("hooked %s in %s successfully", sym, libname);
-    } else {
-        int err = shadowhook_get_errno();
-        LOGW("hook %s in %s: err %d (%s)", sym, libname, err, shadowhook_to_errmsg(err));
     }
 }
 
@@ -771,14 +726,17 @@ void ResolutionController::install_hooks() {
         return;
     hooks_installed_ = true;
 
-    shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
+    auto &reg = HookRegistry::instance();
+    reg.init_shadowhook();
     LOGI("installing extended resolution control hooks");
 
-    void *nw_handle = dlopen("libnativewindow.so", RTLD_NOW);
+    // resolve helper symbols from already-loaded platform libraries without force-loading unused ones
+    void *nw_handle = dlopen("libnativewindow.so", RTLD_NOW | RTLD_NOLOAD);
     if (!nw_handle)
-        nw_handle = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW);
-
+        nw_handle = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW | RTLD_NOLOAD);
     if (nw_handle) {
+        s_nw_acquire = reinterpret_cast<WindowRefFn>(dlsym(nw_handle, "ANativeWindow_acquire"));
+        s_nw_release = reinterpret_cast<WindowRefFn>(dlsym(nw_handle, "ANativeWindow_release"));
         orig_nw_getWidth = reinterpret_cast<GetDimensionFn>(dlsym(nw_handle, "ANativeWindow_getWidth"));
         orig_nw_getHeight = reinterpret_cast<GetDimensionFn>(dlsym(nw_handle, "ANativeWindow_getHeight"));
         orig_nw_getFormat = reinterpret_cast<GetDimensionFn>(dlsym(nw_handle, "ANativeWindow_getFormat"));
@@ -786,11 +744,14 @@ void ResolutionController::install_hooks() {
         orig_nw_fromSurface = reinterpret_cast<ANativeWindowFromSurfaceFn>(dlsym(nw_handle, "ANativeWindow_fromSurface"));
     }
 
-    void *android_handle = dlopen("libandroid.so", RTLD_NOW);
+    void *android_handle = dlopen("libandroid.so", RTLD_NOW | RTLD_NOLOAD);
     if (!android_handle)
-        android_handle = dlopen("/system/lib64/libandroid.so", RTLD_NOW);
-
+        android_handle = dlopen("/system/lib64/libandroid.so", RTLD_NOW | RTLD_NOLOAD);
     if (android_handle) {
+        if (!s_nw_acquire)
+            s_nw_acquire = reinterpret_cast<WindowRefFn>(dlsym(android_handle, "ANativeWindow_acquire"));
+        if (!s_nw_release)
+            s_nw_release = reinterpret_cast<WindowRefFn>(dlsym(android_handle, "ANativeWindow_release"));
         orig_android_getWidth = reinterpret_cast<GetDimensionFn>(dlsym(android_handle, "ANativeWindow_getWidth"));
         orig_android_getHeight = reinterpret_cast<GetDimensionFn>(dlsym(android_handle, "ANativeWindow_getHeight"));
         orig_android_getFormat = reinterpret_cast<GetDimensionFn>(dlsym(android_handle, "ANativeWindow_getFormat"));
@@ -798,134 +759,127 @@ void ResolutionController::install_hooks() {
         orig_android_fromSurface = reinterpret_cast<ANativeWindowFromSurfaceFn>(dlsym(android_handle, "ANativeWindow_fromSurface"));
     }
 
-    void *egl_handle = dlopen("libEGL.so", RTLD_NOW);
-    if (!egl_handle)
-        egl_handle = dlopen("/system/lib64/libEGL.so", RTLD_NOW);
-
-    void *adreno_handle = dlopen("/vendor/lib64/egl/libEGL_adreno.so", RTLD_NOW);
-    if (!adreno_handle)
-        adreno_handle = dlopen("libEGL_adreno.so", RTLD_NOW);
-
-    void *gles_handle = dlopen("libGLESv2.so", RTLD_NOW);
-    if (!gles_handle)
-        gles_handle = dlopen("/system/lib64/libGLESv2.so", RTLD_NOW);
+    void *gles_handle = dlopen("libGLESv2.so", RTLD_NOW | RTLD_NOLOAD);
     if (gles_handle) {
         orig_glGetIntegerv = reinterpret_cast<GlGetIntegervFn>(dlsym(gles_handle, "glGetIntegerv"));
     }
 
-    void *gui_handle = dlopen("libgui.so", RTLD_NOW);
+    void *gui_handle = dlopen("libgui.so", RTLD_NOW | RTLD_NOLOAD);
     if (!gui_handle)
-        gui_handle = dlopen("/system/lib64/libgui.so", RTLD_NOW);
+        gui_handle = dlopen("/system/lib64/libgui.so", RTLD_NOW | RTLD_NOLOAD);
     if (gui_handle) {
         s_surface_setScalingMode = reinterpret_cast<SurfaceSetScalingModeFn>(
             dlsym(gui_handle, "_ZN7android7Surface14setScalingModeEi"));
         LOGI("resolved Surface::setScalingMode: %p", s_surface_setScalingMode);
-
-        hook_sym(gui_handle, "libgui.so",
-                 "_ZN7android21SurfaceComposerClient11Transaction19setDestinationFrameERKNS_2spINS_14SurfaceControlEEERKNS_4RectE",
-                 reinterpret_cast<void *>(hooked_setDestinationFrame),
-                 reinterpret_cast<void **>(&orig_setDestinationFrame));
-
-        hook_sym(gui_handle, "libgui.so",
-                 "_ZN7android16BLASTBufferQueueC1ERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEb",
-                 reinterpret_cast<void *>(hooked_bbq_ctor_c1),
-                 reinterpret_cast<void **>(&orig_bbq_ctor_c1));
-
-        hook_sym(gui_handle, "libgui.so",
-                 "_ZN7android16BLASTBufferQueueC2ERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEb",
-                 reinterpret_cast<void *>(hooked_bbq_ctor_c2),
-                 reinterpret_cast<void **>(&orig_bbq_ctor_c2));
-
-        hook_sym(gui_handle, "libgui.so",
-                 "_ZN7android16BLASTBufferQueue6updateERKNS_2spINS_14SurfaceControlEEEjji",
-                 reinterpret_cast<void *>(hooked_bbq_update),
-                 reinterpret_cast<void **>(&orig_bbq_update));
     }
 
-    void *vk_handle = dlopen("libvulkan.so", RTLD_NOW);
+    reg.hook_symbol("libgui.so",
+                    "_ZN7android21SurfaceComposerClient11Transaction19setDestinationFrameERKNS_2spINS_14SurfaceControlEEERKNS_4RectE",
+                    reinterpret_cast<void *>(hooked_setDestinationFrame),
+                    reinterpret_cast<void **>(&orig_setDestinationFrame));
+
+    reg.hook_symbol("libgui.so",
+                    "_ZN7android16BLASTBufferQueueC1ERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEb",
+                    reinterpret_cast<void *>(hooked_bbq_ctor_c1),
+                    reinterpret_cast<void **>(&orig_bbq_ctor_c1));
+
+    reg.hook_symbol("libgui.so",
+                    "_ZN7android16BLASTBufferQueueC2ERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEb",
+                    reinterpret_cast<void *>(hooked_bbq_ctor_c2),
+                    reinterpret_cast<void **>(&orig_bbq_ctor_c2));
+
+    reg.hook_symbol("libgui.so",
+                    "_ZN7android16BLASTBufferQueue6updateERKNS_2spINS_14SurfaceControlEEEjji",
+                    reinterpret_cast<void *>(hooked_bbq_update),
+                    reinterpret_cast<void **>(&orig_bbq_update));
 
     // hook nativewindow in libnativewindow.so
-    hook_sym(nw_handle, "libnativewindow.so", "ANativeWindow_setBuffersGeometry",
-             reinterpret_cast<void *>(hooked_nw_ANativeWindow_setBuffersGeometry),
-             reinterpret_cast<void **>(&orig_nw_setBuffersGeometry));
+    reg.hook_symbol("libnativewindow.so", "ANativeWindow_setBuffersGeometry",
+                    reinterpret_cast<void *>(hooked_nw_ANativeWindow_setBuffersGeometry),
+                    reinterpret_cast<void **>(&orig_nw_setBuffersGeometry));
 
-    hook_sym(nw_handle, "libnativewindow.so", "ANativeWindow_getWidth",
-             reinterpret_cast<void *>(hooked_nw_ANativeWindow_getWidth),
-             reinterpret_cast<void **>(&orig_nw_getWidth));
+    reg.hook_symbol("libnativewindow.so", "ANativeWindow_getWidth",
+                    reinterpret_cast<void *>(hooked_nw_ANativeWindow_getWidth),
+                    reinterpret_cast<void **>(&orig_nw_getWidth));
 
-    hook_sym(nw_handle, "libnativewindow.so", "ANativeWindow_getHeight",
-             reinterpret_cast<void *>(hooked_nw_ANativeWindow_getHeight),
-             reinterpret_cast<void **>(&orig_nw_getHeight));
+    reg.hook_symbol("libnativewindow.so", "ANativeWindow_getHeight",
+                    reinterpret_cast<void *>(hooked_nw_ANativeWindow_getHeight),
+                    reinterpret_cast<void **>(&orig_nw_getHeight));
 
-    hook_sym(nw_handle, "libnativewindow.so", "ANativeWindow_fromSurface",
-             reinterpret_cast<void *>(hooked_nw_ANativeWindow_fromSurface),
-             reinterpret_cast<void **>(&orig_nw_fromSurface));
+    reg.hook_symbol("libnativewindow.so", "ANativeWindow_fromSurface",
+                    reinterpret_cast<void *>(hooked_nw_ANativeWindow_fromSurface),
+                    reinterpret_cast<void **>(&orig_nw_fromSurface));
 
     // hook nativewindow in libandroid.so
-    hook_sym(android_handle, "libandroid.so", "ANativeWindow_setBuffersGeometry",
-             reinterpret_cast<void *>(hooked_android_ANativeWindow_setBuffersGeometry),
-             reinterpret_cast<void **>(&orig_android_setBuffersGeometry));
+    reg.hook_symbol("libandroid.so", "ANativeWindow_setBuffersGeometry",
+                    reinterpret_cast<void *>(hooked_android_ANativeWindow_setBuffersGeometry),
+                    reinterpret_cast<void **>(&orig_android_setBuffersGeometry));
 
-    hook_sym(android_handle, "libandroid.so", "ANativeWindow_getWidth",
-             reinterpret_cast<void *>(hooked_android_ANativeWindow_getWidth),
-             reinterpret_cast<void **>(&orig_android_getWidth));
+    reg.hook_symbol("libandroid.so", "ANativeWindow_getWidth",
+                    reinterpret_cast<void *>(hooked_android_ANativeWindow_getWidth),
+                    reinterpret_cast<void **>(&orig_android_getWidth));
 
-    hook_sym(android_handle, "libandroid.so", "ANativeWindow_getHeight",
-             reinterpret_cast<void *>(hooked_android_ANativeWindow_getHeight),
-             reinterpret_cast<void **>(&orig_android_getHeight));
+    reg.hook_symbol("libandroid.so", "ANativeWindow_getHeight",
+                    reinterpret_cast<void *>(hooked_android_ANativeWindow_getHeight),
+                    reinterpret_cast<void **>(&orig_android_getHeight));
 
-    hook_sym(android_handle, "libandroid.so", "ANativeWindow_fromSurface",
-             reinterpret_cast<void *>(hooked_android_ANativeWindow_fromSurface),
-             reinterpret_cast<void **>(&orig_android_fromSurface));
+    reg.hook_symbol("libandroid.so", "ANativeWindow_fromSurface",
+                    reinterpret_cast<void *>(hooked_android_ANativeWindow_fromSurface),
+                    reinterpret_cast<void **>(&orig_android_fromSurface));
 
     // hook GLES viewport and scissor
-    hook_sym(gles_handle, "libGLESv2.so", "glViewport",
-             reinterpret_cast<void *>(hooked_glViewport),
-             reinterpret_cast<void **>(&orig_glViewport));
+    reg.hook_symbol("libGLESv2.so", "glViewport",
+                    reinterpret_cast<void *>(hooked_glViewport),
+                    reinterpret_cast<void **>(&orig_glViewport));
 
-    hook_sym(gles_handle, "libGLESv2.so", "glScissor",
-             reinterpret_cast<void *>(hooked_glScissor),
-             reinterpret_cast<void **>(&orig_glScissor));
+    reg.hook_symbol("libGLESv2.so", "glScissor",
+                    reinterpret_cast<void *>(hooked_glScissor),
+                    reinterpret_cast<void **>(&orig_glScissor));
 
     // hook EGL surface creation and query
-    hook_sym(egl_handle, "libEGL.so", "eglCreateWindowSurface",
-             reinterpret_cast<void *>(hooked_eglCreateWindowSurface),
-             reinterpret_cast<void **>(&orig_eglCreateWindowSurface));
+    reg.hook_symbol("libEGL.so", "eglCreateWindowSurface",
+                    reinterpret_cast<void *>(hooked_eglCreateWindowSurface),
+                    reinterpret_cast<void **>(&orig_eglCreateWindowSurface));
 
-    hook_sym(egl_handle, "libEGL.so", "eglQuerySurface",
-             reinterpret_cast<void *>(hooked_eglQuerySurface),
-             reinterpret_cast<void **>(&orig_eglQuerySurface));
+    reg.hook_symbol("libEGL.so", "eglQuerySurface",
+                    reinterpret_cast<void *>(hooked_eglQuerySurface),
+                    reinterpret_cast<void **>(&orig_eglQuerySurface));
 
-    if (adreno_handle) {
-        hook_sym(adreno_handle, "libEGL_adreno.so", "eglCreateWindowSurface",
-                 reinterpret_cast<void *>(hooked_vendor_eglCreateWindowSurface),
-                 reinterpret_cast<void **>(&orig_vendor_eglCreateWindowSurface));
-        hook_sym(adreno_handle, "libEGL_adreno.so", "eglQuerySurface",
-                 reinterpret_cast<void *>(hooked_vendor_eglQuerySurface),
-                 reinterpret_cast<void **>(&orig_vendor_eglQuerySurface));
-    }
-    hook_sym(nullptr, "libGLES_mali.so", "eglCreateWindowSurface",
-             reinterpret_cast<void *>(hooked_vendor_eglCreateWindowSurface),
-             reinterpret_cast<void **>(&orig_vendor_eglCreateWindowSurface));
-    hook_sym(nullptr, "libGLES_mali.so", "eglQuerySurface",
-             reinterpret_cast<void *>(hooked_vendor_eglQuerySurface),
-             reinterpret_cast<void **>(&orig_vendor_eglQuerySurface));
+    reg.hook_symbol("libEGL_adreno.so", "eglCreateWindowSurface",
+                    reinterpret_cast<void *>(hooked_adreno_eglCreateWindowSurface),
+                    reinterpret_cast<void **>(&orig_adreno_eglCreateWindowSurface));
+    reg.hook_symbol("libEGL_adreno.so", "eglQuerySurface",
+                    reinterpret_cast<void *>(hooked_adreno_eglQuerySurface),
+                    reinterpret_cast<void **>(&orig_adreno_eglQuerySurface));
+
+    reg.hook_symbol("libGLES_mali.so", "eglCreateWindowSurface",
+                    reinterpret_cast<void *>(hooked_mali_eglCreateWindowSurface),
+                    reinterpret_cast<void **>(&orig_mali_eglCreateWindowSurface));
+    reg.hook_symbol("libGLES_mali.so", "eglQuerySurface",
+                    reinterpret_cast<void *>(hooked_mali_eglQuerySurface),
+                    reinterpret_cast<void **>(&orig_mali_eglQuerySurface));
 
     // hook vulkan surface creation
-    hook_sym(vk_handle, "libvulkan.so", "vkCreateAndroidSurfaceKHR",
-             reinterpret_cast<void *>(hooked_vkCreateAndroidSurfaceKHR),
-             reinterpret_cast<void **>(&orig_vkCreateAndroidSurfaceKHR));
+    reg.hook_symbol("libvulkan.so", "vkCreateAndroidSurfaceKHR",
+                    reinterpret_cast<void *>(hooked_vkCreateAndroidSurfaceKHR),
+                    reinterpret_cast<void **>(&orig_vkCreateAndroidSurfaceKHR));
 }
 
 void ResolutionController::post_specialize() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!config_.enabled) {
+        return;
+    }
     install_hooks();
     res_dirty_.store(true, std::memory_order_release);
 }
 
 void ResolutionController::shutdown() {
-    active_window_.store(nullptr);
-    if (jvm_ && hook_class_) {
-        JNIEnv *env = get_jni_env();
+    std::lock_guard<std::mutex> lock(mutex_);
+    release_window_ref(active_window_);
+    active_window_ = nullptr;
+    if (hook_class_) {
+        JNIEnv *env = jni_utils::get_jni_env();
         if (env) {
             env->DeleteGlobalRef(hook_class_);
         }

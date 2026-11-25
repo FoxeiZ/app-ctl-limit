@@ -19,33 +19,29 @@ public:
 
     void on_frame(double actual_fps, double frame_time_ms, uint32_t target_fps);
     void schedule_reload() { pending_reload_.store(true, std::memory_order_release); }
-    bool has_pending_reload() const { return pending_reload_.load(std::memory_order_relaxed); }
+    bool has_pending_reload() const { return pending_reload_.load(std::memory_order_acquire); }
     void set_enabled(bool enabled);
-    bool is_enabled() const { return enabled_; }
-    void set_jvm(JavaVM *jvm) { jvm_ = jvm; }
+    bool is_enabled() const { return enabled_.load(std::memory_order_acquire); }
 
 private:
     FpsOverlayController() = default;
 
     std::mutex mutex_;
-    bool enabled_ = false;
+    std::atomic<bool> enabled_ { false };
     OverlayConfig config_;
     std::string package_name_;
     uint64_t last_update_ns_ = 0;
     std::atomic<bool> pending_reload_ { false };
 
-    JavaVM *jvm_ = nullptr;
     jclass overlay_class_ = nullptr;
     jmethodID configure_mid_ = nullptr;
     jmethodID update_text_mid_ = nullptr;
     jmethodID hide_mid_ = nullptr;
     bool dex_loaded_ = false;
 
-    JNIEnv *get_jni_env();
-    bool load_dex_class(JNIEnv *env);
-    jobject get_foreground_activity(JNIEnv *env);
-    void reload_config_if_needed(JNIEnv *env);
-    void apply_configuration(JNIEnv *env, jobject activity);
+    bool load_dex_class_locked(JNIEnv *env);
+    void reload_config_if_needed_locked(JNIEnv *env);
+    void apply_configuration_locked(JNIEnv *env, jobject activity);
 };
 
 } // namespace throttler
