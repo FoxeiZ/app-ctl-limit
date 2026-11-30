@@ -260,9 +260,9 @@ void test_cli_command_parser() {
 }
 
 void test_ipc_wire_contracts() {
-    EXPECT_EQ(IPC_VERSION, 5);
+    EXPECT_EQ(IPC_VERSION, 6);
     EXPECT_EQ(sizeof(IpcHeader), 12U);
-    EXPECT_EQ(sizeof(IpcCheckAppReq), 132U);
+    EXPECT_EQ(sizeof(IpcCheckAppReq), 136U);
 }
 
 } // namespace

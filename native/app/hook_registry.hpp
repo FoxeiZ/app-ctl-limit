@@ -4,6 +4,8 @@
 #include <EGL/egl.h>
 #include <vulkan/vulkan.h>
 
+#include <string>
+
 namespace throttler {
 
 using VkProcInterceptor = PFN_vkVoidFunction (*)(PFN_vkVoidFunction real_fn);
@@ -12,6 +14,10 @@ using EglProcInterceptor = __eglMustCastToProperFunctionPointerType (*)(__eglMus
 class HookRegistry {
 public:
     static HookRegistry &instance();
+
+    // package of the process being specialised, used to locate the staged
+    // ShadowHook helper on temporary-root builds
+    void set_package(const std::string &package_name);
 
     void init_shadowhook();
 

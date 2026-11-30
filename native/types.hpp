@@ -20,7 +20,7 @@ inline int get_fps_signal() {
 }
 
 constexpr uint32_t IPC_MAGIC = 0x5A594754; // zygt
-constexpr uint16_t IPC_VERSION = 5;
+constexpr uint16_t IPC_VERSION = 6;
 
 enum IpcCommand : uint16_t {
     CMD_CHECK_APP = 1,
@@ -140,6 +140,7 @@ struct IpcHeader {
 
 struct IpcCheckAppReq {
     int32_t pid;
+    int32_t uid; // target app uid from preAppSpecialize, used for /data/user/<n>
     char package_name[128];
 };
 

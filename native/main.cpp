@@ -37,7 +37,7 @@ public:
 
         const char *process = env->GetStringUTFChars(args->nice_name, nullptr);
         if (process && process[0] != '\0') {
-            throttler::AppManager::instance().on_pre_specialize(process);
+            throttler::AppManager::instance().on_pre_specialize(process, static_cast<int32_t>(args->uid));
             env->ReleaseStringUTFChars(args->nice_name, process);
         } else {
             if (process) {

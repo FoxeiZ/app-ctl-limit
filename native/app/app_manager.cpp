@@ -50,7 +50,7 @@ void AppManager::set_context(zygisk::Api *api, JNIEnv *env) {
     }
 }
 
-bool AppManager::query_companion_config(const char *process_name, int pid) {
+bool AppManager::query_companion_config(const char *process_name, int pid, int32_t uid) {
     int fd = api_->connectCompanion();
     if (fd < 0) {
         LOGE("failed to connect to zygisk companion");
@@ -60,6 +60,7 @@ bool AppManager::query_companion_config(const char *process_name, int pid) {
     IpcHeader hdr { IPC_MAGIC, IPC_VERSION, CMD_CHECK_APP, sizeof(IpcCheckAppReq) };
     IpcCheckAppReq req { };
     req.pid = pid;
+    req.uid = uid;
     strlcpy(req.package_name, process_name, sizeof(req.package_name));
 
     if (!write_exact(fd, &hdr, sizeof(hdr)) || !write_exact(fd, &req, sizeof(req))) {
@@ -128,14 +129,14 @@ bool AppManager::query_companion_config(const char *process_name, int pid) {
     return true;
 }
 
-bool AppManager::on_pre_specialize(const char *process_name) {
+bool AppManager::on_pre_specialize(const char *process_name, int32_t uid) {
     if (!process_name || strlen(process_name) == 0) {
         api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
         return false;
     }
 
     // query config and apply root cgroup/cpuset rules in a single companion round-trip
-    should_throttle_ = query_companion_config(process_name, getpid());
+    should_throttle_ = query_companion_config(process_name, getpid(), uid);
     if (!should_throttle_) {
         // unload module for unthrottled processes
         LOGD("process %s not configured for throttling, unloading", process_name);
@@ -158,6 +159,9 @@ void AppManager::on_post_specialize() {
 
     int pid = getpid();
     LOGI("running post_specialize for pid %d (%s)", pid, active_config_.package_name.c_str());
+
+    // lets the hook registry find a helper staged for temporary-root setups
+    HookRegistry::instance().set_package(active_config_.package_name);
 
     for (IAppSubsystem *sub : subsystems_) {
         sub->post_specialize();

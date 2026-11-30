@@ -21,6 +21,29 @@ A Magisk / KernelSU / APatch Zygisk module for per-application resource throttli
   - Android SDK CMake + Ninja
   - Android SDK `platforms/` and `build-tools/` (`d8`) plus `javac` (JDK 8+)
 
+## Temporary root / late-loaded KernelSU
+
+When KernelSU (or another LKM) is loaded **after** boot, the kernel skips the
+`post-fs-data` stage, so the module's `system/lib64` is never mounted into
+`/system/lib64`. CPU affinity and cpuset rules still work, but ShadowHook
+cannot find `libshadowhook_nothing.so` and every graphics hook fails with
+`Init linker mod failed` (errno 12).
+
+The module handles this automatically:
+
+- the root companion stages `libshadowhook_nothing.so` into the target app's
+  `code_cache` the first time the app is specialised;
+- the app redirects ShadowHook's single `dlopen("libshadowhook_nothing.so")`
+  to that copy (`-Wl,--wrap=dlopen`), so the helper is still loaded fresh and
+  ShadowHook's linker scan stays valid.
+
+Early-mounted installs are unaffected: the redirect stays inactive while the
+helper is already present in `/system/lib64`.
+
+CPU quota additionally needs a kernel that exposes `cpu.cfs_quota_us`
+(cgroup v1) or `cpu.max` (v2). Some MediaTek kernels ship `cpuctl` without CFS
+bandwidth control; affinity still works there, quota cannot be enforced.
+
 ## Building & Packaging
 
 Always invoke Python commands through `uv`:
