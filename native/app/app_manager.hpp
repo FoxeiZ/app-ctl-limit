@@ -14,7 +14,7 @@ public:
     static AppManager &instance();
 
     void set_context(zygisk::Api *api, JNIEnv *env);
-    bool on_pre_specialize(const char *process_name);
+    bool on_pre_specialize(const char *process_name, int32_t uid);
     void on_post_specialize();
 
 private:
@@ -28,7 +28,7 @@ private:
     AffinityController affinity_controller_;
     std::vector<IAppSubsystem *> subsystems_;
 
-    bool query_companion_config(const char *process_name, int pid);
+    bool query_companion_config(const char *process_name, int pid, int32_t uid);
 };
 
 } // namespace throttler

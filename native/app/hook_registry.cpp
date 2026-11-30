@@ -2,9 +2,13 @@
 #include <shadowhook.h>
 
 #include <android/log.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <dlfcn.h>
 #include <mutex>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -14,6 +18,9 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
+// implemented in dlopen_wrap.c, linked with -Wl,--wrap=dlopen
+extern "C" void throttler_set_nothing_path(const char *path);
+
 namespace throttler {
 
 namespace {
@@ -21,6 +28,44 @@ namespace {
 std::once_flag s_shadowhook_once;
 std::once_flag s_vk_ipa_once;
 std::once_flag s_egl_gpa_once;
+
+// Outlives shadowhook_init(); the wrapper keeps a pointer to it.
+std::string s_nothing_path;
+
+// Package name handed over by AppManager before hooks are installed.
+std::string s_package_name;
+
+// Where the root companion stages libshadowhook_nothing.so when the module
+// was late-loaded and its system/lib64 was never mounted. Empty on a normal
+// install, which leaves the dlopen wrapper inactive.
+std::string shadowhook_helper_path() {
+    if (s_package_name.empty())
+        return {};
+
+    std::string pkg = s_package_name;
+    const size_t colon = pkg.find(':');
+    if (colon != std::string::npos)
+        pkg.resize(colon);
+    if (pkg.empty())
+        return {};
+
+    char user_dir[32];
+    snprintf(user_dir, sizeof(user_dir), "/data/user/%u",
+             static_cast<unsigned>(getuid() / 100000U));
+
+    std::string path =
+        std::string(user_dir) + "/" + pkg + "/code_cache/libshadowhook_nothing.so";
+    if (access(path.c_str(), R_OK) == 0)
+        return path;
+    LOGD("helper not staged: %s (errno %d)", path.c_str(), errno);
+
+    path = "/data/data/" + pkg + "/code_cache/libshadowhook_nothing.so";
+    if (access(path.c_str(), R_OK) == 0)
+        return path;
+    LOGD("helper not staged: %s (errno %d)", path.c_str(), errno);
+
+    return {};
+}
 
 std::mutex s_hook_mutex;
 std::unordered_set<void *> s_hooked_addrs;
@@ -84,6 +129,10 @@ HookRegistry &HookRegistry::instance() {
     return registry;
 }
 
+void HookRegistry::set_package(const std::string &package_name) {
+    s_package_name = package_name;
+}
+
 void HookRegistry::init_shadowhook() {
     std::call_once(s_shadowhook_once, []() {
 #if defined(ZYGISK_THROTTLER_DEBUG)
@@ -93,6 +142,11 @@ void HookRegistry::init_shadowhook() {
 #else
         constexpr bool debuggable = true;
 #endif
+        s_nothing_path = shadowhook_helper_path();
+        if (!s_nothing_path.empty()) {
+            throttler_set_nothing_path(s_nothing_path.c_str());
+            LOGI("using staged shadowhook helper: %s", s_nothing_path.c_str());
+        }
         int res = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, debuggable);
         LOGI("shadowhook_init(UNIQUE, debug=%d) -> %d (%s)",
              debuggable ? 1 : 0, res, shadowhook_to_errmsg(res));

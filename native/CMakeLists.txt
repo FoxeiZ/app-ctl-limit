@@ -72,6 +72,7 @@ add_library(${MODULE_NAME} SHARED
     app/hidden_api.cpp
     app/jni_utils.cpp
     app/hook_registry.cpp
+    app/dlopen_wrap.c
     app/template_formatter.cpp
     app/fps_overlay_controller.cpp
     app/gpu_spoof_controller.cpp
@@ -80,6 +81,9 @@ add_library(${MODULE_NAME} SHARED
 )
 target_compile_definitions(${MODULE_NAME} PRIVATE ZYGISK_THROTTLER_DEBUG=$<IF:$<CONFIG:Debug>,1,0>)
 target_link_libraries(${MODULE_NAME} PRIVATE shadowhook_static cjson_static log dl)
+# temporary-root builds: stage the ShadowHook helper through the app's
+# code_cache when the module's system/lib64 was never mounted (late load)
+target_link_options(${MODULE_NAME} PRIVATE -Wl,--wrap=dlopen)
 strip_and_move(${MODULE_NAME})
 
 # standalone zctl cli utility
