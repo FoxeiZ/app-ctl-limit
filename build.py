@@ -5,6 +5,7 @@ import functools
 import json
 import operator
 import os
+import re
 import shutil
 import subprocess as sp
 import sys
@@ -440,6 +441,427 @@ def clean_cmd(args: Namespace):
         shutil.rmtree(p)
 
 
+ALLOWED_DT_NEEDED = frozenset({"liblog.so", "libdl.so", "libm.so", "libc.so"})
+FORBIDDEN_UNDEFINED_PREFIXES = ("__cxa_thread_atexit",)
+
+HOOKED_SYMBOLS: dict[str, list[str]] = {
+    "libgui.so": [
+        "_ZN7android7Surface16hook_queueBufferEP13ANativeWindowP19ANativeWindowBufferi",
+        "_ZN7android7Surface11queueBufferEP19ANativeWindowBufferi",
+        "_ZN7android19BufferQueueProducer11queueBufferEiRKNS_22IGraphicBufferProducer16QueueBufferInputEPNS1_17QueueBufferOutputE",
+        "_ZN7android7Surface14setScalingModeEi",
+        "_ZN7android21SurfaceComposerClient11Transaction19setDestinationFrameERKNS_2spINS_14SurfaceControlEEERKNS_4RectE",
+        "_ZN7android16BLASTBufferQueueC1ERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEb",
+        "_ZN7android16BLASTBufferQueueC2ERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEb",
+        "_ZN7android16BLASTBufferQueue6updateERKNS_2spINS_14SurfaceControlEEEjji",
+    ],
+    "libnativewindow.so": [
+        "ANativeWindow_setBuffersGeometry",
+        "ANativeWindow_getWidth",
+        "ANativeWindow_getHeight",
+        "ANativeWindow_getFormat",
+        "ANativeWindow_acquire",
+        "ANativeWindow_release",
+        "ANativeWindow_queueBuffer",
+    ],
+    "libandroid.so": [
+        "ANativeWindow_setBuffersGeometry",
+        "ANativeWindow_getWidth",
+        "ANativeWindow_getHeight",
+        "ANativeWindow_getFormat",
+        "ANativeWindow_acquire",
+        "ANativeWindow_release",
+        "ANativeWindow_fromSurface",
+    ],
+    "libEGL.so": [
+        "eglSwapBuffers",
+        "eglSwapBuffersWithDamageKHR",
+        "eglCreateWindowSurface",
+        "eglQuerySurface",
+        "eglMakeCurrent",
+        "eglGetProcAddress",
+        "eglGetCurrentContext",
+    ],
+    "libGLESv2.so": [
+        "glGetString",
+        "glTexImage2D",
+        "glBindFramebuffer",
+        "glViewport",
+        "glScissor",
+        "glGetIntegerv",
+        "glBlitFramebuffer",
+        "glGenFramebuffers",
+        "glGenRenderbuffers",
+        "glRenderbufferStorage",
+        "glFramebufferRenderbuffer",
+    ],
+    "libGLESv3.so": [
+        "glGetString",
+        "glTexImage2D",
+        "glBindFramebuffer",
+        "glViewport",
+        "glScissor",
+        "glGetIntegerv",
+        "glBlitFramebuffer",
+        "glGenFramebuffers",
+        "glGenRenderbuffers",
+        "glRenderbufferStorage",
+        "glFramebufferRenderbuffer",
+    ],
+    "libGLESv1_CM.so": [
+        "glGetString",
+        "glTexImage2D",
+    ],
+    "libvulkan.so": [
+        "vkGetInstanceProcAddr",
+        "vkGetDeviceProcAddr",
+        "vkQueuePresentKHR",
+        "vkCreateAndroidSurfaceKHR",
+        "vkGetPhysicalDeviceProperties",
+        "vkGetPhysicalDeviceProperties2",
+    ],
+    "libc.so": [
+        "__system_property_get",
+        "__system_property_read_callback",
+    ],
+}
+
+VENDOR_HOOKED_SYMBOLS: dict[str, list[str]] = {
+    "libEGL_adreno.so": [
+        "eglSwapBuffers",
+        "eglCreateWindowSurface",
+        "eglQuerySurface",
+    ],
+    "libGLES_mali.so": [
+        "eglSwapBuffers",
+        "eglCreateWindowSurface",
+        "eglQuerySurface",
+    ],
+}
+
+
+def _get_ndk_llvm_bin() -> Path:
+    prebuilt_root = ANDROID_NDK_HOME / "toolchains" / "llvm" / "prebuilt"
+    if not prebuilt_root.is_dir():
+        raise FileNotFoundError(f"NDK LLVM prebuilt directory not found: {prebuilt_root}")
+    for candidate in sorted(prebuilt_root.iterdir()):
+        bin_dir = candidate / "bin"
+        if bin_dir.is_dir():
+            return bin_dir
+    raise FileNotFoundError(f"NDK LLVM bin directory not found under {prebuilt_root}")
+
+
+def _tool_exe(bin_dir: Path, name: str) -> Path:
+    suffix = ".exe" if os.name == "nt" else ""
+    return bin_dir / f"{name}{suffix}"
+
+
+def _parse_dt_needed(readelf_output: str) -> list[str]:
+    return re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", readelf_output)
+
+
+def _parse_load_alignments(readelf_output: str) -> list[str]:
+    alignments: list[str] = []
+    for line in readelf_output.splitlines():
+        tokens = line.split()
+        if tokens and tokens[0] == "LOAD":
+            alignments.append(tokens[-1])
+    return alignments
+
+
+def _parse_nm_symbols(nm_output: str) -> set[str]:
+    symbols: set[str] = set()
+    for line in nm_output.splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        raw_sym = parts[-1]
+        symbols.add(raw_sym.split("@@", 1)[0].split("@", 1)[0])
+    return symbols
+
+
+def validate_elf_binaries(lib_dir: Path, abis: Sequence[str], llvm_bin: Path | None = None):
+    bin_dir = llvm_bin if llvm_bin is not None else _get_ndk_llvm_bin()
+    readelf = _tool_exe(bin_dir, "llvm-readelf")
+    nm = _tool_exe(bin_dir, "llvm-nm")
+    errors: list[str] = []
+
+    for abi in abis:
+        mod_so = lib_dir / abi / f"lib{MODULE_ID}.so"
+        if not mod_so.exists():
+            errors.append(f"missing built library: {mod_so}")
+            continue
+
+        dyn_out = exec_out([str(readelf), "-d", str(mod_so)])
+        errors.extend(
+            f"{abi} lib{MODULE_ID}.so has forbidden DT_NEEDED: {needed}"
+            for needed in _parse_dt_needed(dyn_out)
+            if needed not in ALLOWED_DT_NEEDED
+        )
+
+        undef_out = exec_out([str(nm), "-D", "-u", str(mod_so)])
+        undef_syms = sorted(_parse_nm_symbols(undef_out))
+        if not undef_syms:
+            errors.append(f"{abi} lib{MODULE_ID}.so has no dynamic undefined symbols (unexpected empty dynsym)")
+        errors.extend(
+            f"{abi} lib{MODULE_ID}.so imports forbidden TLS destructor symbol '{sym}' "
+            "(non-trivial thread_local destructor crashes temp-root /memfd:zygisk-module)"
+            for sym in undef_syms
+            if sym.startswith(FORBIDDEN_UNDEFINED_PREFIXES)
+        )
+
+    helper_abis = list(abis)
+    if "armeabi-v7a" not in helper_abis and (lib_dir / "armeabi-v7a" / "libshadowhook_nothing.so").exists():
+        helper_abis.append("armeabi-v7a")
+
+    for abi in helper_abis:
+        helper_so = lib_dir / abi / "libshadowhook_nothing.so"
+        if not helper_so.exists():
+            errors.append(f"missing built helper: {helper_so}")
+            continue
+        phdr_out = exec_out([str(readelf), "-l", str(helper_so)])
+        alignments = _parse_load_alignments(phdr_out)
+        if not alignments:
+            errors.append(f"{abi} libshadowhook_nothing.so has no LOAD segments")
+        errors.extend(
+            f"{abi} libshadowhook_nothing.so LOAD alignment is {align} (expected 0x4000)"
+            for align in alignments
+            if align.lower() != "0x4000"
+        )
+
+    if errors:
+        raise RuntimeError("ELF verification failed:\n  - " + "\n  - ".join(errors))
+
+
+def check_hooks_against_dumps(libs_dir: Path, llvm_bin: Path | None = None) -> bool:
+    if not libs_dir.is_dir():
+        print(f"skipping hook symbol check: {libs_dir} does not exist")
+        return True
+
+    bin_dir = llvm_bin if llvm_bin is not None else _get_ndk_llvm_bin()
+    nm = _tool_exe(bin_dir, "llvm-nm")
+
+    abi_dirs = sorted(
+        p for p in libs_dir.rglob("*") if p.is_dir() and p.name in {"lib64", "lib"}
+    )
+    if not abi_dirs:
+        print(f"skipping hook symbol check: no lib/ or lib64/ snapshots under {libs_dir}")
+        return True
+
+    errors: list[str] = []
+    checked_libs = 0
+    for abi_dir in abi_dirs:
+        rel = abi_dir.relative_to(libs_dir).as_posix()
+        for lib_name, req_syms in HOOKED_SYMBOLS.items():
+            so_path = abi_dir / lib_name
+            if not so_path.exists():
+                errors.append(f"{rel}: missing {lib_name}")
+                continue
+            checked_libs += 1
+            exported = _parse_nm_symbols(exec_out([str(nm), "-D", "--defined-only", str(so_path)]))
+            errors.extend(f"{rel}/{lib_name}: missing symbol {sym}" for sym in req_syms if sym not in exported)
+
+        for lib_name, req_syms in VENDOR_HOOKED_SYMBOLS.items():
+            so_path = abi_dir / lib_name
+            if not so_path.exists():
+                continue
+            checked_libs += 1
+            exported = _parse_nm_symbols(exec_out([str(nm), "-D", "--defined-only", str(so_path)]))
+            errors.extend(
+                f"{rel}/{lib_name}: missing vendor symbol {sym}" for sym in req_syms if sym not in exported
+            )
+
+    if errors:
+        raise RuntimeError("hook symbol check failed:\n  - " + "\n  - ".join(errors))
+
+    print(f"hook symbol check passed across {len(abi_dirs)} snapshot(s) ({checked_libs} libraries verified)")
+    return True
+
+
+def check_elf_cmd(args: Namespace):
+    mapped = ABI_MAP.get(args.abi) if args.abi else None
+    abis = [mapped] if mapped else SUPPORTED_ABIS
+    validate_elf_binaries(LIB_OUTPUT_DIR, abis)
+    print(f"ELF verification passed for {', '.join(abis)}")
+
+
+def check_hooks_cmd(args: Namespace):
+    libs_dir = Path(args.libs_dir)
+    if not libs_dir.is_absolute():
+        libs_dir = ROOT_DIR / libs_dir
+    check_hooks_against_dumps(libs_dir)
+
+
+def _find_latest_sdk_platform_jar() -> Path:
+    platforms_dir = ANDROID_HOME / "platforms"
+    for p in sorted(platforms_dir.glob("android-*"), key=lambda path: _parse_version_tuple(path.name), reverse=True):
+        candidate = p / "android.jar"
+        if candidate.exists():
+            return candidate
+    raise RuntimeError("android.jar not found in ANDROID_HOME/platforms")
+
+
+def _find_latest_build_tools_dir() -> Path:
+    build_tools_dir = ANDROID_HOME / "build-tools"
+    for b in sorted(build_tools_dir.glob("*"), key=lambda path: _parse_version_tuple(path.name), reverse=True):
+        if b.is_dir():
+            return b
+    raise RuntimeError("build-tools not found in ANDROID_HOME/build-tools")
+
+
+def _find_keytool() -> Path:
+    javac_path = shutil.which("javac")
+    if javac_path:
+        candidate = Path(javac_path).parent / ("keytool.exe" if os.name == "nt" else "keytool")
+        if candidate.exists():
+            return candidate
+    found = shutil.which("keytool")
+    if found:
+        return Path(found)
+    raise RuntimeError("keytool not found alongside javac or in PATH")
+
+
+def build_probe_apk(install: bool = False, device: str | None = None) -> Path:
+    probe_src = ROOT_DIR / "tests" / "probe_apk"
+    if not probe_src.is_dir():
+        raise FileNotFoundError(f"probe APK source directory not found: {probe_src}")
+
+    android_jar = _find_latest_sdk_platform_jar()
+    bt_dir = _find_latest_build_tools_dir()
+    llvm_bin = _get_ndk_llvm_bin()
+
+    clang_name = "aarch64-linux-android26-clang++.cmd" if os.name == "nt" else "aarch64-linux-android26-clang++"
+    d8_bin = bt_dir / ("d8.bat" if os.name == "nt" else "d8")
+    aapt2_bin = bt_dir / ("aapt2.exe" if os.name == "nt" else "aapt2")
+    zipalign_bin = bt_dir / ("zipalign.exe" if os.name == "nt" else "zipalign")
+    apksigner_bin = bt_dir / ("apksigner.bat" if os.name == "nt" else "apksigner")
+
+    work_dir = BUILD_DIR / "probe_apk"
+    out_dir = OUTPUT_DIR / "probe"
+    shutil.rmtree(work_dir, ignore_errors=True)
+    classes_dir = work_dir / "classes"
+    lib_out = work_dir / "lib" / "arm64-v8a" / "libprobe.so"
+    classes_dir.mkdir(parents=True, exist_ok=True)
+    lib_out.parent.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    exec_cmd(
+        [
+            str(llvm_bin / clang_name),
+            "-std=c++17",
+            "-O2",
+            "-shared",
+            "-fPIC",
+            "-static-libstdc++",
+            str(probe_src / "jni" / "probe.cpp"),
+            "-o",
+            str(lib_out),
+            "-lEGL",
+            "-lGLESv3",
+            "-lvulkan",
+            "-landroid",
+            "-llog",
+        ]
+    )
+
+    java_files = sorted(str(p) for p in (probe_src / "src").rglob("*.java"))
+    exec_cmd(["javac", "--release", "11", "-classpath", str(android_jar), "-d", str(classes_dir), *java_files])
+
+    class_files = sorted(str(p) for p in classes_dir.rglob("*.class"))
+    exec_cmd([str(d8_bin), "--min-api", "26", "--lib", str(android_jar), "--output", str(work_dir), *class_files])
+
+    unsigned_apk = work_dir / "unsigned.apk"
+    aligned_apk = work_dir / "aligned.apk"
+    signed_apk = out_dir / "probe.apk"
+
+    exec_cmd(
+        [
+            str(aapt2_bin),
+            "link",
+            "-o",
+            str(unsigned_apk),
+            "--manifest",
+            str(probe_src / "AndroidManifest.xml"),
+            "-I",
+            str(android_jar),
+            "--min-sdk-version",
+            "26",
+            "--target-sdk-version",
+            "34",
+            "--auto-add-overlay",
+        ]
+    )
+
+    with zipfile.ZipFile(unsigned_apk, "a") as apk_zip:
+        apk_zip.write(work_dir / "classes.dex", "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
+        apk_zip.write(lib_out, "lib/arm64-v8a/libprobe.so", compress_type=zipfile.ZIP_STORED)
+
+    exec_cmd([str(zipalign_bin), "-p", "-f", "4", str(unsigned_apk), str(aligned_apk)])
+
+    keystore = out_dir / "probe_debug.keystore"
+    if not keystore.exists():
+        user_debug_ks = Path.home() / ".android" / "debug.keystore"
+        if user_debug_ks.exists():
+            shutil.copy2(user_debug_ks, keystore)
+        else:
+            exec_cmd(
+                [
+                    str(_find_keytool()),
+                    "-genkeypair",
+                    "-v",
+                    "-keystore",
+                    str(keystore),
+                    "-storepass",
+                    "android",
+                    "-alias",
+                    "androiddebugkey",
+                    "-keypass",
+                    "android",
+                    "-keyalg",
+                    "RSA",
+                    "-keysize",
+                    "2048",
+                    "-validity",
+                    "10000",
+                    "-dname",
+                    "CN=Probe,O=Test,C=US",
+                ]
+            )
+
+    exec_cmd(
+        [
+            str(apksigner_bin),
+            "sign",
+            "--ks",
+            str(keystore),
+            "--ks-pass",
+            "pass:android",
+            "--key-pass",
+            "pass:android",
+            "--out",
+            str(signed_apk),
+            str(aligned_apk),
+        ]
+    )
+    print(f"* built probe APK: {signed_apk}")
+
+    if install:
+        try:
+            exec_adb_cmd(["install", "-r", str(signed_apk)], device=device)
+        except Exception:
+            exec_adb_cmd(["push", str(signed_apk), "/data/local/tmp/probe.apk"], device=device)
+            exec_adb_shell(
+                "pm install -r /data/local/tmp/probe.apk && rm -f /data/local/tmp/probe.apk",
+                device=device,
+                root=True,
+            )
+    return signed_apk
+
+
+def probe_cmd(args: Namespace):
+    build_probe_apk(install=args.install, device=args.device)
+
+
 def validate_package_integrity(module_path: Path):
     # ensure no test dumps or unapproved device binaries are packaged
     allowed_so_names = {f"lib{MODULE_ID}.so", "libshadowhook_nothing.so"}
@@ -552,6 +974,7 @@ def build_zip(args: Namespace):
         dst_file.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_file, dst_file)
     validate_package_integrity(module_path)
+    validate_elf_binaries(LIB_OUTPUT_DIR, SUPPORTED_ABIS)
 
     # build zip
     build_name = f"{MODULE_NAME}-{RELEASE_NAME}-{GIT_COMMIT_COUNT}-{GIT_COMMIT_HASH}-{build_type}"
@@ -701,6 +1124,19 @@ def main():
     flash_args.add_argument("-r", "--reboot", dest="reboot", action="store_true")
     flash_args.add_argument("--skip", dest="skip", action="store_true")
     flash_args.set_defaults(func=flash)
+
+    check_elf_args = subps.add_parser("check-elf")
+    check_elf_args.add_argument("-a", "--abi", dest="abi", choices=ABI_CHOICES, default=None)
+    check_elf_args.set_defaults(func=check_elf_cmd)
+
+    check_hooks_args = subps.add_parser("check-hooks")
+    check_hooks_args.add_argument("--libs-dir", dest="libs_dir", default="test_dumps/libs")
+    check_hooks_args.set_defaults(func=check_hooks_cmd)
+
+    probe_args = subps.add_parser("probe")
+    probe_args.add_argument("-s", "--device", dest="device", required=False)
+    probe_args.add_argument("--install", dest="install", action="store_true")
+    probe_args.set_defaults(func=probe_cmd)
 
     args = ap.parse_args(sys.argv[1:])
     initialize(args)

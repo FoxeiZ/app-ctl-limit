@@ -12,6 +12,8 @@ target_include_directories(cjson_host PUBLIC ${NATIVE_DIR}/thirdparty/cJSON)
 add_executable(test_core
     test_core.cpp
     ${NATIVE_DIR}/config.cpp
+    ${NATIVE_DIR}/companion/cgroup_subsystem.cpp
+    ${NATIVE_DIR}/companion/cpuset_subsystem.cpp
     ${NATIVE_DIR}/companion/helper_staging.cpp
     ${NATIVE_DIR}/app/template_formatter.cpp
     ${NATIVE_DIR}/cli/command.cpp

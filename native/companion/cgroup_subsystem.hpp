@@ -8,6 +8,10 @@ namespace throttler {
 
 class CgroupSubsystem : public IRootSubsystem {
 public:
+    explicit CgroupSubsystem(std::string v2_root = "/sys/fs/cgroup", std::string v1_root = "/dev/cpuctl")
+        : v2_root_(std::move(v2_root))
+        , v1_root_(std::move(v1_root)) {}
+
     const char *name() const override { return "CgroupSubsystem"; }
     bool init() override;
     bool apply_to_process(int pid, const AppConfig &config) override;
@@ -17,6 +21,8 @@ public:
 
 private:
     bool is_v2_ = true;
+    std::string v2_root_;
+    std::string v1_root_;
     std::string base_path_;
 
     bool detect_cgroup_version();
