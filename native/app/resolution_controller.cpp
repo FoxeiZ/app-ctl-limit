@@ -5,6 +5,7 @@
 #include "hook_registry.hpp"
 #include "jni_utils.hpp"
 #include "resolution_hook_dex.hpp"
+#include "resolution_math.hpp"
 #include "thirdparty/cJSON/cJSON.h"
 
 #include <EGL/egl.h>
@@ -591,28 +592,8 @@ ResolutionConfig ResolutionController::get_config() const {
     return config_;
 }
 
-static bool is_main_surface_dimension(int32_t queried, int32_t orig_dim, int32_t scaled_dim) {
-    if (orig_dim <= 0)
-        return true;
-    // do not spoof small offscreen Pbuffers or secondary UI windows with the main display size
-    if (scaled_dim > 0 && std::abs(queried - scaled_dim) <= 4)
-        return true;
-    return queried >= (orig_dim / 2);
-}
-
 int32_t ResolutionController::compute_scaled_dim_locked(int32_t queried, int32_t orig_dim, int32_t scaled_dim, int32_t fixed_dim) const {
-    if (!config_.enabled)
-        return queried;
-    if (queried > 0 && !is_main_surface_dimension(queried, orig_dim, scaled_dim)) {
-        return queried;
-    }
-    if (fixed_dim > 0)
-        return fixed_dim;
-    int32_t base = (orig_dim > 0) ? orig_dim : queried;
-    if (base > 0 && config_.scale > 0.05f && config_.scale <= 1.0f) {
-        return std::max(2, static_cast<int32_t>(base * config_.scale)) & ~1;
-    }
-    return base;
+    return resolution_math::compute_scaled_dim(config_.enabled, config_.scale, fixed_dim, queried, orig_dim, scaled_dim);
 }
 
 int32_t ResolutionController::get_scaled_width_locked(int32_t base_width) const {
@@ -1133,7 +1114,7 @@ void ResolutionController::on_pre_egl_swap(void *egl_display, void *egl_surface)
 
     int32_t src_w = get_scaled_width(surf_w);
     int32_t src_h = get_scaled_height(surf_h);
-    if (src_w <= 0 || src_h <= 0 || src_w >= surf_w || src_h >= surf_h) {
+    if (!resolution_math::should_upscale_viewport(src_w, src_h, surf_w, surf_h)) {
         return;
     }
 

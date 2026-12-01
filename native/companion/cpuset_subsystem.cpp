@@ -2,17 +2,23 @@
 #include "../config.hpp"
 #include "../sys_utils.hpp"
 
-#include <android/log.h>
 #include <cstring>
-#include <fcntl.h>
+#include <fstream>
 #include <sys/stat.h>
-#include <unistd.h>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
 #define TAG "ZygiskThrottlerCpuset"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+#else
+#define LOGD(...) ((void)0)
+#define LOGI(...) ((void)0)
+#define LOGW(...) ((void)0)
+#define LOGE(...) ((void)0)
+#endif
 
 namespace throttler {
 
@@ -21,24 +27,21 @@ bool CpusetSubsystem::write_file(const std::string &path, const std::string &con
 }
 
 std::string CpusetSubsystem::read_file(const std::string &path) {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
+    std::ifstream ifs(path);
+    if (!ifs.is_open())
         return "";
-    char buf[64] = { 0 };
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0)
-        return "";
-    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) {
-        buf[--n] = '\0';
+    std::string line;
+    std::getline(ifs, line);
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) {
+        line.pop_back();
     }
-    return std::string(buf);
+    return line;
 }
 
 bool CpusetSubsystem::init() {
     struct stat st;
-    if (stat("/dev/cpuset", &st) != 0) {
-        LOGW("/dev/cpuset not available on this device");
+    if (stat(root_path_.c_str(), &st) != 0) {
+        LOGW("%s not available on this device", root_path_.c_str());
         available_ = false;
         return false;
     }
@@ -50,14 +53,14 @@ bool CpusetSubsystem::init() {
     }
 
     // initialize mems and cpus from root cpuset if needed
-    std::string root_mems = read_file("/dev/cpuset/mems");
+    std::string root_mems = read_file(root_path_ + "/mems");
     if (!root_mems.empty()) {
         write_file(base_path_ + "/mems", root_mems);
     } else {
         write_file(base_path_ + "/mems", "0");
     }
 
-    std::string root_cpus = read_file("/dev/cpuset/cpus");
+    std::string root_cpus = read_file(root_path_ + "/cpus");
     if (!root_cpus.empty()) {
         write_file(base_path_ + "/cpus", root_cpus);
     }
@@ -88,7 +91,7 @@ bool CpusetSubsystem::apply_to_process(int pid, const AppConfig &config) {
     if (mems.empty()) {
         mems = read_file(base_path_ + "/mems");
         if (mems.empty())
-            mems = read_file("/dev/cpuset/mems");
+            mems = read_file(root_path_ + "/mems");
         if (mems.empty())
             mems = "0";
         if (!write_file(app_dir + "/mems", mems)) {
@@ -132,8 +135,8 @@ bool CpusetSubsystem::unthrottle_process(int pid, const std::string &pkg) {
 
     // move process back to root cpuset containing all online cores
     std::string pid_str = std::to_string(pid);
-    if (!write_file("/dev/cpuset/cgroup.procs", pid_str)) {
-        write_file("/dev/cpuset/tasks", pid_str);
+    if (!write_file(root_path_ + "/cgroup.procs", pid_str)) {
+        write_file(root_path_ + "/tasks", pid_str);
     }
 
     LOGI("unthrottled pid %d from cpuset (restored to root cpuset)", pid);

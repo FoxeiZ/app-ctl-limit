@@ -1,5 +1,9 @@
+#include "app/resolution_math.hpp"
 #include "app/template_formatter.hpp"
+#include "app/texture_math.hpp"
 #include "cli/command.hpp"
+#include "companion/cgroup_subsystem.hpp"
+#include "companion/cpuset_subsystem.hpp"
 #include "companion/helper_staging.hpp"
 #include "config.hpp"
 #include "types.hpp"
@@ -376,6 +380,160 @@ void test_temp_root_helper_staging() {
     fs::remove_all(root, ec);
 }
 
+void test_texture_math() {
+    using namespace throttler::texture_math;
+
+    EXPECT_EQ(aligned_row_bytes(3, 3, 4), 12U);
+    EXPECT_EQ(aligned_row_bytes(3, 3, 1), 9U);
+    EXPECT_EQ(aligned_row_bytes(5, 2, 4), 12U);
+
+    int32_t tw = 0;
+    int32_t th = 0;
+    compute_texture_target_dims(256, 128, 0, 2, 0, tw, th);
+    EXPECT_EQ(tw, 128);
+    EXPECT_EQ(th, 64);
+
+    compute_texture_target_dims(256, 256, 0, 1, 64, tw, th);
+    EXPECT_EQ(tw, 64);
+    EXPECT_EQ(th, 64);
+
+    // mip level 1 halves the effective max_dimension budget
+    compute_texture_target_dims(128, 128, 1, 1, 64, tw, th);
+    EXPECT_EQ(tw, 32);
+    EXPECT_EQ(th, 32);
+
+    // unsized internalformats stay unsized for GLES 2.0; sized ones map to 16-bit
+    EXPECT_EQ(resolve_16bit_internalformat(static_cast<int32_t>(kGlRgba), kGlRgba), static_cast<int32_t>(kGlRgba));
+    EXPECT_EQ(resolve_16bit_internalformat(static_cast<int32_t>(kGlRgb), kGlRgb), static_cast<int32_t>(kGlRgb));
+    EXPECT_EQ(resolve_16bit_internalformat(0x8058, kGlRgba), kGlRgba4);
+    EXPECT_EQ(resolve_16bit_internalformat(0x8051, kGlRgb), kGlRgb565);
+
+    // verify 2x2 -> 1x1 RGBA8888 downsample + RGBA4444 bit packing
+    const uint8_t src_rgba[16] = {
+        0xF0, 0xA0, 0x50, 0x10, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    uint8_t ds_rgba[4] = { 0 };
+    downsample_pixels(src_rgba, 2, 2, 4, 4, ds_rgba, 1, 1);
+    EXPECT_EQ(ds_rgba[0], 0xF0);
+    EXPECT_EQ(ds_rgba[1], 0xA0);
+    EXPECT_EQ(ds_rgba[2], 0x50);
+    EXPECT_EQ(ds_rgba[3], 0x10);
+
+    uint8_t conv16[4] = { 0 };
+    uint8_t fused16[4] = { 0 };
+    convert_rgba8888_to_rgba4444(ds_rgba, 1, 1, 4, conv16);
+    downsample_and_convert_rgba4444(src_rgba, 2, 2, 4, fused16, 1, 1);
+    EXPECT_EQ(std::memcmp(conv16, fused16, 2), 0);
+    uint16_t packed_rgba4 = 0;
+    std::memcpy(&packed_rgba4, fused16, sizeof(packed_rgba4));
+    EXPECT_EQ(packed_rgba4, static_cast<uint16_t>(0xFA51));
+
+    // verify RGB888 -> RGB565 bit packing
+    const uint8_t src_rgb[4] = { 0xF8, 0xFC, 0xF8, 0x00 };
+    uint8_t out_rgb565[4] = { 0 };
+    convert_rgb888_to_rgb565(src_rgb, 1, 1, 4, out_rgb565);
+    uint16_t packed_rgb565 = 0;
+    std::memcpy(&packed_rgb565, out_rgb565, sizeof(packed_rgb565));
+    EXPECT_EQ(packed_rgb565, static_cast<uint16_t>(0xFFFF));
+}
+
+void test_resolution_math() {
+    using namespace throttler::resolution_math;
+
+    EXPECT_TRUE(is_main_surface_dimension(1280, 1280, 640));
+    EXPECT_TRUE(is_main_surface_dimension(640, 1280, 640));
+    EXPECT_TRUE(!is_main_surface_dimension(64, 1280, 640));
+
+    EXPECT_EQ(compute_scaled_dim(false, 0.5f, 0, 1280, 1280, 640), 1280);
+    EXPECT_EQ(compute_scaled_dim(true, 0.5f, 0, 1280, 1280, 640), 640);
+    EXPECT_EQ(compute_scaled_dim(true, 0.5f, 0, 64, 1280, 640), 64);
+    EXPECT_EQ(compute_scaled_dim(true, 0.5f, 540, 1280, 1280, 640), 540);
+
+    EXPECT_TRUE(should_upscale_viewport(640, 360, 1280, 720));
+    EXPECT_TRUE(!should_upscale_viewport(1280, 720, 1280, 720));
+    EXPECT_TRUE(!should_upscale_viewport(0, 360, 1280, 720));
+}
+
+void test_cgroup_and_cpuset_subsystems() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "zygisk_throttler_sysfs_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    // cgroup v2 path
+    const fs::path v2_root = root / "cg_v2";
+    const fs::path v1_missing = root / "cg_v1_missing";
+    write_text_file(v2_root / "cgroup.controllers", "cpuset cpu io memory\n");
+
+    CgroupSubsystem cg_v2(v2_root.string(), v1_missing.string());
+    EXPECT_TRUE(cg_v2.init());
+    EXPECT_TRUE(cg_v2.is_v2());
+
+    AppConfig app {};
+    app.package_name = "com.test.sysfs";
+    app.cpu_quota = { true, 50, 100000, 200000 };
+    EXPECT_TRUE(cg_v2.apply_to_process(4242, app));
+    EXPECT_EQ(read_text_file(v2_root / "zygisk_throttler" / "com.test.sysfs" / "cpu.max"), "200000 100000");
+    EXPECT_EQ(read_text_file(v2_root / "zygisk_throttler" / "com.test.sysfs" / "cgroup.procs"), "4242");
+
+    EXPECT_TRUE(cg_v2.unthrottle_process(4242, "com.test.sysfs"));
+    EXPECT_EQ(read_text_file(v2_root / "zygisk_throttler" / "com.test.sysfs" / "cpu.max"), "max 100000");
+    EXPECT_EQ(read_text_file(v2_root / "cgroup.procs"), "4242");
+
+    // cgroup v1 fallback without CONFIG_CFS_BANDWIDTH (cpu.shares only)
+    const fs::path v2_no_cpu = root / "cg_v2_nocpu";
+    const fs::path v1_shares = root / "cg_v1_shares";
+    write_text_file(v2_no_cpu / "cgroup.controllers", "cpuset memory\n");
+    fs::create_directories(v1_shares, ec);
+
+    CgroupSubsystem cg_v1_fb(v2_no_cpu.string(), v1_shares.string());
+    EXPECT_TRUE(cg_v1_fb.init());
+    EXPECT_TRUE(!cg_v1_fb.is_v2());
+    EXPECT_TRUE(cg_v1_fb.apply_to_process(5150, app));
+    EXPECT_EQ(read_text_file(v1_shares / "zygisk_throttler" / "com.test.sysfs" / "cpu.shares"), "512");
+    EXPECT_EQ(read_text_file(v1_shares / "zygisk_throttler" / "com.test.sysfs" / "cgroup.procs"), "5150");
+    EXPECT_TRUE(cg_v1_fb.unthrottle_process(5150, "com.test.sysfs"));
+    EXPECT_EQ(read_text_file(v1_shares / "zygisk_throttler" / "com.test.sysfs" / "cpu.shares"), "1024");
+    EXPECT_EQ(read_text_file(v1_shares / "cgroup.procs"), "5150");
+
+    // cgroup v1 with CONFIG_CFS_BANDWIDTH
+    const fs::path v1_cfs = root / "cg_v1_cfs";
+    const fs::path v1_cfs_app = v1_cfs / "zygisk_throttler" / "com.test.sysfs";
+    write_text_file(v1_cfs_app / "cpu.cfs_period_us", "100000");
+    write_text_file(v1_cfs_app / "cpu.cfs_quota_us", "-1");
+
+    CgroupSubsystem cg_v1_bw(v2_no_cpu.string(), v1_cfs.string());
+    EXPECT_TRUE(cg_v1_bw.init());
+    EXPECT_TRUE(!cg_v1_bw.is_v2());
+    EXPECT_TRUE(cg_v1_bw.apply_to_process(6160, app));
+    EXPECT_EQ(read_text_file(v1_cfs_app / "cpu.cfs_period_us"), "100000");
+    EXPECT_EQ(read_text_file(v1_cfs_app / "cpu.cfs_quota_us"), "200000");
+    EXPECT_EQ(read_text_file(v1_cfs_app / "cpu.shares"), "512");
+    EXPECT_TRUE(cg_v1_bw.unthrottle_process(6160, "com.test.sysfs"));
+    EXPECT_EQ(read_text_file(v1_cfs_app / "cpu.cfs_quota_us"), "-1");
+    EXPECT_EQ(read_text_file(v1_cfs_app / "cpu.shares"), "1024");
+
+    // cpuset subsystem
+    const fs::path cpuset_root = root / "cpuset";
+    write_text_file(cpuset_root / "mems", "0\n");
+    write_text_file(cpuset_root / "cpus", "0-7\n");
+
+    CpusetSubsystem cpuset(cpuset_root.string());
+    EXPECT_TRUE(cpuset.init());
+    app.affinity.enabled = true;
+    app.affinity.mask = 0x0FULL;
+    std::strncpy(app.affinity.cores_str, "0x0F", sizeof(app.affinity.cores_str) - 1);
+    EXPECT_TRUE(cpuset.apply_to_process(7170, app));
+    EXPECT_EQ(read_text_file(cpuset_root / "zygisk_throttler" / "com.test.sysfs" / "mems"), "0");
+    EXPECT_EQ(read_text_file(cpuset_root / "zygisk_throttler" / "com.test.sysfs" / "cpus"), "0-3");
+    EXPECT_EQ(read_text_file(cpuset_root / "zygisk_throttler" / "com.test.sysfs" / "cgroup.procs"), "7170");
+    EXPECT_TRUE(cpuset.unthrottle_process(7170, "com.test.sysfs"));
+    EXPECT_EQ(read_text_file(cpuset_root / "cgroup.procs"), "7170");
+
+    fs::remove_all(root, ec);
+}
+
 } // namespace
 
 int main() {
@@ -386,6 +544,9 @@ int main() {
     test_cli_command_parser();
     test_ipc_wire_contracts();
     test_temp_root_helper_staging();
+    test_texture_math();
+    test_resolution_math();
+    test_cgroup_and_cpuset_subsystems();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test check(s) failed\n";

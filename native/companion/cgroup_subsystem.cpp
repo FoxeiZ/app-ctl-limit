@@ -2,16 +2,23 @@
 #include "../sys_utils.hpp"
 
 #include <algorithm>
-#include <android/log.h>
 #include <fstream>
 #include <sstream>
 #include <sys/stat.h>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
 #define TAG "ZygiskThrottlerCgroup"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+#else
+#define LOGD(...) ((void)0)
+#define LOGI(...) ((void)0)
+#define LOGW(...) ((void)0)
+#define LOGE(...) ((void)0)
+#endif
 
 namespace throttler {
 
@@ -37,25 +44,26 @@ static bool has_exact_controller_token(const std::string &controllers, const cha
 bool CgroupSubsystem::detect_cgroup_version() {
     struct stat st;
     // check cgroup v2 root and verify exact "cpu" controller token (avoid matching "cpuset"/"cpuacct")
-    if (stat("/sys/fs/cgroup/cgroup.controllers", &st) == 0) {
-        std::ifstream f("/sys/fs/cgroup/cgroup.controllers");
+    std::string v2_controllers = v2_root_ + "/cgroup.controllers";
+    if (stat(v2_controllers.c_str(), &st) == 0) {
+        std::ifstream f(v2_controllers);
         std::string controllers;
         if (f.is_open()) {
             std::getline(f, controllers);
         }
         if (has_exact_controller_token(controllers, "cpu")) {
             is_v2_ = true;
-            base_path_ = "/sys/fs/cgroup/zygisk_throttler";
-            LOGI("cgroup v2 detected at /sys/fs/cgroup");
+            base_path_ = v2_root_ + "/zygisk_throttler";
+            LOGI("cgroup v2 detected at %s", v2_root_.c_str());
             return true;
         }
     }
 
     // fallback to cgroup v1
-    if (stat("/dev/cpuctl", &st) == 0) {
+    if (stat(v1_root_.c_str(), &st) == 0) {
         is_v2_ = false;
-        base_path_ = "/dev/cpuctl/zygisk_throttler";
-        LOGI("cgroup v1 detected at /dev/cpuctl");
+        base_path_ = v1_root_ + "/zygisk_throttler";
+        LOGI("cgroup v1 detected at %s", v1_root_.c_str());
         return true;
     }
 
@@ -69,17 +77,17 @@ bool CgroupSubsystem::init() {
     }
 
     if (is_v2_) {
-        bool v2_ok = write_file("/sys/fs/cgroup/cgroup.subtree_control", "+cpu") &&
+        bool v2_ok = write_file(v2_root_ + "/cgroup.subtree_control", "+cpu") &&
                      sys_utils::ensure_sysfs_dir(base_path_) &&
                      write_file(base_path_ + "/cgroup.subtree_control", "+cpu");
         if (!v2_ok) {
             struct stat st;
-            if (stat("/dev/cpuctl", &st) == 0) {
-                LOGW("cgroup v2 cpu subtree setup failed; falling back to cgroup v1 /dev/cpuctl");
+            if (stat(v1_root_.c_str(), &st) == 0) {
+                LOGW("cgroup v2 cpu subtree setup failed; falling back to cgroup v1 %s", v1_root_.c_str());
                 is_v2_ = false;
-                base_path_ = "/dev/cpuctl/zygisk_throttler";
+                base_path_ = v1_root_ + "/zygisk_throttler";
             } else {
-                LOGE("cgroup v2 initialization failed and /dev/cpuctl unavailable");
+                LOGE("cgroup v2 initialization failed and %s unavailable", v1_root_.c_str());
                 return false;
             }
         }
@@ -176,7 +184,7 @@ bool CgroupSubsystem::unthrottle_process(int pid, const std::string &pkg) {
         // reset quota to unthrottled maximum
         write_file(app_dir + "/cpu.max", "max 100000");
         // move process back to root cgroup
-        write_file("/sys/fs/cgroup/cgroup.procs", pid_str);
+        write_file(v2_root_ + "/cgroup.procs", pid_str);
     } else {
         std::string app_dir = base_path_ + "/" + pkg;
         // reset cfs quota to unthrottled when supported and restore standard shares
@@ -187,8 +195,8 @@ bool CgroupSubsystem::unthrottle_process(int pid, const std::string &pkg) {
         }
         write_file(app_dir + "/cpu.shares", "1024");
         // move entire thread group back to root cpuctl
-        if (!write_file("/dev/cpuctl/cgroup.procs", pid_str)) {
-            write_file("/dev/cpuctl/tasks", pid_str);
+        if (!write_file(v1_root_ + "/cgroup.procs", pid_str)) {
+            write_file(v1_root_ + "/tasks", pid_str);
         }
     }
 

@@ -122,6 +122,84 @@ class TestBuildScript(unittest.TestCase):
             java_src.write_text("class Demo { int x; }\n", encoding="utf-8")
             self.assertFalse(build._dex_header_matches_source(java_src, header))
 
+    def test_validate_elf_binaries_passes_and_rejects_violations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib_dir = Path(tmp) / "lib"
+            arm64 = lib_dir / "arm64-v8a"
+            arm64.mkdir(parents=True)
+            (arm64 / "libzygisk_throttler.so").write_bytes(b"elf")
+            (arm64 / "libshadowhook_nothing.so").write_bytes(b"elf")
+            fake_bin = Path(tmp) / "bin"
+
+            good_dyn = (
+                "  0x0000000000000001 (NEEDED) Shared library: [liblog.so]\n"
+                "  0x0000000000000001 (NEEDED) Shared library: [libc.so]\n"
+            )
+            good_nm = "                 U __android_log_print\n                 U dlopen\n"
+            good_phdr = (
+                "  LOAD 0x000000 0x0 0x0 0x1d2 0x1d2 R 0x4000\n"
+                "  LOAD 0x0001d8 0x41d8 0x41d8 0x90 0xe28 RW 0x4000\n"
+            )
+
+            with patch.object(build, "exec_out", side_effect=[good_dyn, good_nm, good_phdr]):
+                build.validate_elf_binaries(lib_dir, ["arm64-v8a"], llvm_bin=fake_bin)
+
+            bad_dyn = good_dyn + "  0x0000000000000001 (NEEDED) Shared library: [libEGL.so]\n"
+            with (
+                patch.object(build, "exec_out", side_effect=[bad_dyn, good_nm, good_phdr]),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                build.validate_elf_binaries(lib_dir, ["arm64-v8a"], llvm_bin=fake_bin)
+            self.assertIn("libEGL.so", str(ctx.exception))
+
+            bad_nm = good_nm + "                 U __cxa_thread_atexit_impl@LIBC\n"
+            with (
+                patch.object(build, "exec_out", side_effect=[good_dyn, bad_nm, good_phdr]),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                build.validate_elf_binaries(lib_dir, ["arm64-v8a"], llvm_bin=fake_bin)
+            self.assertIn("__cxa_thread_atexit_impl", str(ctx.exception))
+
+            bad_phdr = "  LOAD 0x000000 0x0 0x0 0x1d2 0x1d2 R 0x1000\n"
+            with (
+                patch.object(build, "exec_out", side_effect=[good_dyn, good_nm, bad_phdr]),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                build.validate_elf_binaries(lib_dir, ["arm64-v8a"], llvm_bin=fake_bin)
+            self.assertIn("0x1000", str(ctx.exception))
+
+    def test_check_hooks_against_dumps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_dir = Path(tmp) / "does_not_exist"
+            self.assertTrue(build.check_hooks_against_dumps(missing_dir, llvm_bin=Path(tmp)))
+
+            snap = Path(tmp) / "libs" / "dev1" / "lib64"
+            snap.mkdir(parents=True)
+            for lib_name in build.HOOKED_SYMBOLS:
+                (snap / lib_name).write_bytes(b"elf")
+
+            def fake_nm(cmd: list[str]) -> str:
+                so_name = Path(cmd[-1]).name
+                syms = build.HOOKED_SYMBOLS[so_name]
+                return "\n".join(f"0000000000001000 T {s}@@VER" for s in syms)
+
+            with patch.object(build, "exec_out", side_effect=fake_nm):
+                self.assertTrue(build.check_hooks_against_dumps(Path(tmp) / "libs", llvm_bin=Path(tmp)))
+
+            def fake_nm_missing(cmd: list[str]) -> str:
+                so_name = Path(cmd[-1]).name
+                syms = build.HOOKED_SYMBOLS[so_name]
+                if so_name == "libandroid.so":
+                    syms = [s for s in syms if s != "ANativeWindow_fromSurface"]
+                return "\n".join(f"0000000000001000 T {s}" for s in syms)
+
+            with (
+                patch.object(build, "exec_out", side_effect=fake_nm_missing),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                build.check_hooks_against_dumps(Path(tmp) / "libs", llvm_bin=Path(tmp))
+            self.assertIn("ANativeWindow_fromSurface", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

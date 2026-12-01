@@ -1,5 +1,6 @@
 #include "texture_controller.hpp"
 #include "hook_registry.hpp"
+#include "texture_math.hpp"
 
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
@@ -31,100 +32,14 @@ TexImage2DFn orig_gles1_glTexImage2D = nullptr;
 std::atomic<GlGetIntegervFn> s_glGetIntegerv { nullptr };
 std::atomic<GlGetStringFn> s_glGetString { nullptr };
 
-size_t aligned_row_bytes(int width, int bytes_per_pixel, int alignment) {
-    size_t raw = static_cast<size_t>(width) * static_cast<size_t>(bytes_per_pixel);
-    if (alignment <= 1)
-        return raw;
-    size_t align = static_cast<size_t>(alignment);
-    return ((raw + align - 1) / align) * align;
-}
-
-void downsample_pixels(const uint8_t *src, int src_w, int src_h, int channels,
-                       int unpack_align, uint8_t *dst, int dst_w, int dst_h) {
-    size_t src_stride = aligned_row_bytes(src_w, channels, unpack_align);
-    size_t dst_stride = aligned_row_bytes(dst_w, channels, unpack_align);
-    for (int y = 0; y < dst_h; ++y) {
-        int sy = (y * src_h) / dst_h;
-        const uint8_t *src_row = src + static_cast<size_t>(sy) * src_stride;
-        uint8_t *dst_row = dst + static_cast<size_t>(y) * dst_stride;
-        for (int x = 0; x < dst_w; ++x) {
-            int sx = (x * src_w) / dst_w;
-            const uint8_t *src_pixel = src_row + static_cast<size_t>(sx * channels);
-            uint8_t *dst_pixel = dst_row + static_cast<size_t>(x * channels);
-            for (int c = 0; c < channels; ++c) {
-                dst_pixel[c] = src_pixel[c];
-            }
-        }
-    }
-}
-
-void convert_rgba8888_to_rgba4444(const uint8_t *src, int w, int h, int unpack_align, uint8_t *dst) {
-    size_t src_stride = aligned_row_bytes(w, 4, unpack_align);
-    size_t dst_stride = aligned_row_bytes(w, 2, unpack_align);
-    for (int y = 0; y < h; ++y) {
-        const uint8_t *src_row = src + static_cast<size_t>(y) * src_stride;
-        auto *dst_row = reinterpret_cast<uint16_t *>(dst + static_cast<size_t>(y) * dst_stride);
-        for (int x = 0; x < w; ++x) {
-            uint8_t r = src_row[x * 4 + 0];
-            uint8_t g = src_row[x * 4 + 1];
-            uint8_t b = src_row[x * 4 + 2];
-            uint8_t a = src_row[x * 4 + 3];
-            dst_row[x] = static_cast<uint16_t>(((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | (a >> 4));
-        }
-    }
-}
-
-void convert_rgb888_to_rgb565(const uint8_t *src, int w, int h, int unpack_align, uint8_t *dst) {
-    size_t src_stride = aligned_row_bytes(w, 3, unpack_align);
-    size_t dst_stride = aligned_row_bytes(w, 2, unpack_align);
-    for (int y = 0; y < h; ++y) {
-        const uint8_t *src_row = src + static_cast<size_t>(y) * src_stride;
-        auto *dst_row = reinterpret_cast<uint16_t *>(dst + static_cast<size_t>(y) * dst_stride);
-        for (int x = 0; x < w; ++x) {
-            uint8_t r = src_row[x * 3 + 0];
-            uint8_t g = src_row[x * 3 + 1];
-            uint8_t b = src_row[x * 3 + 2];
-            dst_row[x] = static_cast<uint16_t>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-        }
-    }
-}
-
-void downsample_and_convert_rgba4444(const uint8_t *src, int src_w, int src_h,
-                                     int unpack_align, uint8_t *dst, int dst_w, int dst_h) {
-    size_t src_stride = aligned_row_bytes(src_w, 4, unpack_align);
-    size_t dst_stride = aligned_row_bytes(dst_w, 2, unpack_align);
-    for (int y = 0; y < dst_h; ++y) {
-        int sy = (y * src_h) / dst_h;
-        const uint8_t *src_row = src + static_cast<size_t>(sy) * src_stride;
-        auto *dst_row = reinterpret_cast<uint16_t *>(dst + static_cast<size_t>(y) * dst_stride);
-        for (int x = 0; x < dst_w; ++x) {
-            int sx = (x * src_w) / dst_w;
-            uint8_t r = src_row[sx * 4 + 0];
-            uint8_t g = src_row[sx * 4 + 1];
-            uint8_t b = src_row[sx * 4 + 2];
-            uint8_t a = src_row[sx * 4 + 3];
-            dst_row[x] = static_cast<uint16_t>(((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | (a >> 4));
-        }
-    }
-}
-
-void downsample_and_convert_rgb565(const uint8_t *src, int src_w, int src_h,
-                                   int unpack_align, uint8_t *dst, int dst_w, int dst_h) {
-    size_t src_stride = aligned_row_bytes(src_w, 3, unpack_align);
-    size_t dst_stride = aligned_row_bytes(dst_w, 2, unpack_align);
-    for (int y = 0; y < dst_h; ++y) {
-        int sy = (y * src_h) / dst_h;
-        const uint8_t *src_row = src + static_cast<size_t>(sy) * src_stride;
-        auto *dst_row = reinterpret_cast<uint16_t *>(dst + static_cast<size_t>(y) * dst_stride);
-        for (int x = 0; x < dst_w; ++x) {
-            int sx = (x * src_w) / dst_w;
-            uint8_t r = src_row[sx * 3 + 0];
-            uint8_t g = src_row[sx * 3 + 1];
-            uint8_t b = src_row[sx * 3 + 2];
-            dst_row[x] = static_cast<uint16_t>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-        }
-    }
-}
+using texture_math::aligned_row_bytes;
+using texture_math::compute_texture_target_dims;
+using texture_math::convert_rgb888_to_rgb565;
+using texture_math::convert_rgba8888_to_rgba4444;
+using texture_math::downsample_and_convert_rgb565;
+using texture_math::downsample_and_convert_rgba4444;
+using texture_math::downsample_pixels;
+using texture_math::resolve_16bit_internalformat;
 
 bool is_gles3_context(GlGetStringFn get_string_fn) {
     if (!get_string_fn)
@@ -192,14 +107,6 @@ bool has_non_standard_unpack_state(int &out_align) {
     return false;
 }
 
-GLint resolve_16bit_internalformat(GLint orig_internalformat, GLenum format) {
-    // preserve unsized internalformats for GLES 2.0 compatibility
-    if (orig_internalformat == static_cast<GLint>(format)) {
-        return orig_internalformat;
-    }
-    return (format == GL_RGBA) ? GL_RGBA4 : GL_RGB565;
-}
-
 void handle_glTexImage2D(GLenum target, GLint level, GLint internalformat,
                          GLsizei width, GLsizei height, GLint border,
                          GLenum format, GLenum type, const void *pixels,
@@ -221,19 +128,7 @@ void handle_glTexImage2D(GLenum target, GLint level, GLint internalformat,
 
     GLsizei target_w = width;
     GLsizei target_h = height;
-
-    if (cfg.downscale_factor > 1) {
-        target_w = std::max(1, static_cast<int>(width / cfg.downscale_factor));
-        target_h = std::max(1, static_cast<int>(height / cfg.downscale_factor));
-    }
-
-    if (cfg.max_dimension > 0) {
-        GLsizei level_max = std::max(1, static_cast<GLsizei>(cfg.max_dimension >> std::min(level, 15)));
-        while (target_w > level_max || target_h > level_max) {
-            target_w = std::max(1, target_w / 2);
-            target_h = std::max(1, target_h / 2);
-        }
-    }
+    compute_texture_target_dims(width, height, level, cfg.downscale_factor, cfg.max_dimension, target_w, target_h);
 
     // if no dimensions changed and 16-bit forcing is not active, forward directly
     if (target_w == width && target_h == height && !cfg.force_16bit) {

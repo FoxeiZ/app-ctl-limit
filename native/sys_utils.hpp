@@ -4,14 +4,21 @@
 #include <cerrno>
 #include <cstdint>
 #include <fcntl.h>
-#include <sched.h>
 #include <string>
 #include <sys/stat.h>
+
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#else
+#include <sched.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 namespace throttler::sys_utils {
 
+#if !defined(_WIN32)
 inline uint64_t get_monotonic_ns() {
     struct timespec ts {};
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -26,8 +33,27 @@ inline void fill_cpu_set(uint64_t mask, cpu_set_t &out) {
         }
     }
 }
+#endif
 
 inline bool write_sysfs_file(const std::string &path, const std::string &content) {
+#if defined(_WIN32)
+    int fd = _open(path.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+    if (fd < 0)
+        return false;
+    size_t total = 0;
+    const size_t len = content.length();
+    bool ok = true;
+    while (total < len) {
+        int w = _write(fd, content.data() + total, static_cast<unsigned int>(len - total));
+        if (w <= 0) {
+            ok = false;
+            break;
+        }
+        total += static_cast<size_t>(w);
+    }
+    _close(fd);
+    return ok;
+#else
     int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
     if (fd < 0)
         return false;
@@ -50,9 +76,19 @@ inline bool write_sysfs_file(const std::string &path, const std::string &content
     }
     close(fd);
     return ok;
+#endif
 }
 
 inline bool ensure_sysfs_dir(const std::string &dir_path) {
+#if defined(_WIN32)
+    if (_mkdir(dir_path.c_str()) == 0)
+        return true;
+    if (errno == EEXIST) {
+        struct _stat64 st {};
+        return _stat64(dir_path.c_str(), &st) == 0 && ((st.st_mode & _S_IFDIR) != 0);
+    }
+    return false;
+#else
     if (mkdir(dir_path.c_str(), 0755) == 0)
         return true;
     if (errno == EEXIST) {
@@ -60,6 +96,7 @@ inline bool ensure_sysfs_dir(const std::string &dir_path) {
         return stat(dir_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
     }
     return false;
+#endif
 }
 
 } // namespace throttler::sys_utils
