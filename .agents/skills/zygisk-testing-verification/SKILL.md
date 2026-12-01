@@ -76,7 +76,7 @@ During reboot, physical USB connections disconnect and re-enumerate multiple tim
 adb logcat -c
 
 # launch target package
-adb shell monkey -p com.YoStarEN.AzurLane -c android.intent.category.LAUNCHER 1
+adb shell monkey -p com.example.game -c android.intent.category.LAUNCHER 1
 ```
 
 ### Process Liveness & Tombstone Diagnosis

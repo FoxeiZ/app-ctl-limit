@@ -32,11 +32,11 @@ fi
 support=false
 for abi in $SUPPORTED_ABIS
 do
-  if [ "$ARCH" == "$abi" ]; then
+  if [ "$ARCH" = "$abi" ]; then
     support=true
   fi
 done
-if [ "$support" == "false" ]; then
+if [ "$support" = "false" ]; then
   abort "! Unsupported platform: $ARCH"
 else
   ui_print "- Device platform: $ARCH"

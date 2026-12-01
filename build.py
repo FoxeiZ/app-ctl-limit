@@ -22,6 +22,12 @@ VER_NAME = "1.0.0"
 BUILD_TYPE = "debug"
 
 
+def _resolve_release_version(cli_version: str | None) -> str:
+    raw = cli_version if cli_version is not None else os.getenv("RELEASE_VERSION", "")
+    cleaned = raw.strip().removeprefix("v")
+    return cleaned or VER_NAME
+
+
 def _parse_version_tuple(name: str) -> tuple[int, ...]:
     return tuple(int(token) for token in name.replace("-", ".").split(".") if token.isdigit())
 
@@ -96,7 +102,7 @@ def initialize(args: Namespace):
     UNSTRIPPED_OUTPUT_DIR = OUTPUT_DIR / "unstripped" / BUILD_DIR_NAME
     RELEASE_DIR = ROOT_DIR / "release"
     SOURCE_DIR = ROOT_DIR / "native"
-    RELEASE_NAME = VER_NAME
+    RELEASE_NAME = _resolve_release_version(getattr(args, "version", None))
 
 
 def exec_out(cmd: Sequence[str]) -> str:
@@ -1081,6 +1087,7 @@ def flash(args: Namespace):
 def main():
     ap = ArgumentParser(prog="build", description="")
     ap.add_argument("--ndk", dest="ndk", required=False, help="ndk")
+    ap.add_argument("--version", dest="version", required=False, help="override release version")
     ap.add_argument("--save-debug", dest="save_debug", action="store_true")
     ap.add_argument("--force", dest="force", help="build without cache", action="store_true")
     ap.add_argument(
