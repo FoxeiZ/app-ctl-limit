@@ -26,7 +26,7 @@
 #define LOGE(...) ((void)0)
 #endif
 
-#if !defined(__ANDROID__) && !defined(__APPLE__)
+#if !defined(__ANDROID__) && !defined(__APPLE__) && !(defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 38)))
 static size_t strlcpy(char *dst, const char *src, size_t size) {
     size_t src_len = strlen(src);
     if (size > 0) {

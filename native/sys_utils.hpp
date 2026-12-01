@@ -54,7 +54,11 @@ inline bool write_sysfs_file(const std::string &path, const std::string &content
     _close(fd);
     return ok;
 #else
+#if defined(__ANDROID__)
     int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+#else
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+#endif
     if (fd < 0)
         return false;
     size_t total = 0;
