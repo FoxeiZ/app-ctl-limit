@@ -253,6 +253,17 @@ GpuSpoofController &GpuSpoofController::instance() {
     return ctrl;
 }
 
+const char *GpuSpoofController::get_real_gl_string(uint32_t name) {
+    GlGetStringFn fn = __atomic_load_n(&orig_gles2_glGetString, __ATOMIC_ACQUIRE);
+    if (!fn)
+        fn = __atomic_load_n(&orig_gles3_glGetString, __ATOMIC_ACQUIRE);
+    if (!fn)
+        fn = s_orig_glGetString_gpa.load(std::memory_order_acquire);
+    if (!fn)
+        return nullptr;
+    return reinterpret_cast<const char *>(fn(static_cast<GLenum>(name)));
+}
+
 bool GpuSpoofController::init(const AppConfig &config) {
     config_ = config.gpu_spoof;
     return true;

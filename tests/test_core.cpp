@@ -451,7 +451,11 @@ void test_resolution_math() {
     EXPECT_EQ(compute_scaled_dim(true, 0.5f, 540, 1280, 1280, 640), 540);
 
     EXPECT_TRUE(should_upscale_viewport(640, 360, 1280, 720));
+    EXPECT_TRUE(should_upscale_viewport(1280, 360, 1280, 720));
+    EXPECT_TRUE(should_upscale_viewport(640, 720, 1280, 720));
     EXPECT_TRUE(!should_upscale_viewport(1280, 720, 1280, 720));
+    EXPECT_TRUE(!should_upscale_viewport(1300, 360, 1280, 720));
+    EXPECT_TRUE(!should_upscale_viewport(640, 800, 1280, 720));
     EXPECT_TRUE(!should_upscale_viewport(0, 360, 1280, 720));
 }
 

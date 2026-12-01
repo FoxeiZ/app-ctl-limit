@@ -33,7 +33,11 @@ inline int32_t compute_scaled_dim(bool enabled, float scale, int32_t fixed_dim,
 }
 
 inline bool should_upscale_viewport(int32_t src_w, int32_t src_h, int32_t surf_w, int32_t surf_h) {
-    return !(src_w <= 0 || src_h <= 0 || src_w >= surf_w || src_h >= surf_h);
+    if (src_w <= 0 || src_h <= 0 || surf_w <= 0 || surf_h <= 0)
+        return false;
+    if (src_w > surf_w || src_h > surf_h)
+        return false;
+    return src_w < surf_w || src_h < surf_h;
 }
 
 } // namespace throttler::resolution_math

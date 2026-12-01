@@ -17,6 +17,9 @@ public:
 
     const GpuSpoofConfig &get_config() const { return config_; }
 
+    // returns the unspoofed GL string via original trampoline when glGetString is hooked, or nullptr if unhooked
+    static const char *get_real_gl_string(uint32_t name);
+
 private:
     GpuSpoofController() = default;
 
