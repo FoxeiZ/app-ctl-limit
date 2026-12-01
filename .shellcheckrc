@@ -1,0 +1,3 @@
+shell=sh
+# sourced Magisk/KernelSU scripts reference dynamic $TMPDIR paths and template variables (MODDIR, DEBUG, SKIPUNZIP)
+disable=SC1091,SC2034

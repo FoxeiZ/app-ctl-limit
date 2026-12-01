@@ -16,3 +16,5 @@ local.properties
 *.dump
 __pycache__/
 *.pyc
+/.vscode/settings.json
+/.vscode/tasks.json

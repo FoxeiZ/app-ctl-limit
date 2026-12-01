@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from argparse import Namespace
@@ -8,6 +9,19 @@ import build
 
 
 class TestBuildScript(unittest.TestCase):
+    def test_resolve_release_version(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RELEASE_VERSION", None)
+            self.assertEqual(build._resolve_release_version(None), build.VER_NAME)
+            self.assertEqual(build._resolve_release_version("v1.2.3"), "1.2.3")
+            self.assertEqual(build._resolve_release_version("v1.2.3-rc.1"), "1.2.3-rc.1")
+            self.assertEqual(build._resolve_release_version("2.0.0"), "2.0.0")
+            self.assertEqual(build._resolve_release_version("  "), build.VER_NAME)
+
+        with patch.dict(os.environ, {"RELEASE_VERSION": "v1.5.0-beta.2"}, clear=False):
+            self.assertEqual(build._resolve_release_version(None), "1.5.0-beta.2")
+            self.assertEqual(build._resolve_release_version("v1.6.0"), "1.6.0")
+
     def test_parse_version_tuple_numeric_ordering(self):
         platforms = ["android-9", "android-35", "android-26", "android-10"]
         ordered = sorted(platforms, key=build._parse_version_tuple, reverse=True)

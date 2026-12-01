@@ -43,7 +43,7 @@ The codebase strictly decouples in-app hooks, root daemon actions, and CLI comma
 ## 3. Directory & File Structure
 
 ```text
-e:/dev/projects/app-ctl-limit/
+app-ctl-limit/
 ├── .agents/
 │   ├── rules/                           # Repository safety rules
 │   └── skills/
@@ -181,7 +181,7 @@ e:/dev/projects/app-ctl-limit/
   - Keep `java/throttler/*.java` lightweight with zero disk footprint at runtime; regenerate `*_dex.hpp` headers via `uv run python build.py dex` whenever Java sources change.
   - Wrap JNI scopes in `JniLocalFrame`, obtain `JNIEnv *` via `jni_utils::get_jni_env()`, and check/clear pending Java exceptions via `jni_utils::clear_if_exception()` after every JNI lookup or invocation. Keep Java method declarations and JNI signatures strictly synchronized.
 
-### Python Tooling Standards (Loose — `build.py` & `tests/`)
+### Python Tooling Standards (Loose - `build.py` & `tests/`)
 - Python is used only for build automation and host tests (`build.py`, `tests/test_build.py`). Follow `pyproject.toml` Ruff formatting (`line-length = 120`) and strict Pyright checks on `build.py` without over-engineering helper scripts.
 
 ### Commenting & Logging
