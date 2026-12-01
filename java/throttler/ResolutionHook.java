@@ -123,8 +123,12 @@ public class ResolutionHook {
 
             float[] computedScale = new float[]{ scale, scale };
             int count = applyScaleToSurfaceViews(decor, enabled, scale, fixedWidth, fixedHeight, computedScale);
-            installOrUpdateTouchHook(activity, enabled, count > 0, computedScale[0], computedScale[1]);
-            Log.i(TAG, "applyResolutionScale: found " + count + " target views (enabled=" + enabled + ", scaleX=" + computedScale[0] + ", scaleY=" + computedScale[1] + ", retry=" + state.retryCount + ")");
+            if (count > 0 || state.proxyCallback != null) {
+                installOrUpdateTouchHook(activity, enabled, count > 0, computedScale[0], computedScale[1]);
+            }
+            if (count > 0 || state.retryCount == 0 || state.retryCount == 10) {
+                Log.i(TAG, "applyResolutionScale: found " + count + " target views (enabled=" + enabled + ", scaleX=" + computedScale[0] + ", scaleY=" + computedScale[1] + ", retry=" + state.retryCount + ")");
+            }
             if (count == 0 && enabled && state.retryCount < 10) {
                 state.retryCount++;
                 sHandler.postDelayed(() -> applyResolutionScaleOnMainThread(activity, state, enabled, scale, fixedWidth, fixedHeight), 500);

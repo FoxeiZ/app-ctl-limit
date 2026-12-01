@@ -1,8 +1,11 @@
 #include "hook_registry.hpp"
+#include "../companion/helper_staging.hpp"
+#include "../config.hpp"
 #include <shadowhook.h>
 
 #include <android/log.h>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
@@ -29,42 +32,33 @@ std::once_flag s_shadowhook_once;
 std::once_flag s_vk_ipa_once;
 std::once_flag s_egl_gpa_once;
 
-// Outlives shadowhook_init(); the wrapper keeps a pointer to it.
+// outlives shadowhook_init(); cleared back to null once initialization finishes
 std::string s_nothing_path;
 
-// Package name handed over by AppManager before hooks are installed.
+// package name handed over by AppManager before hooks are installed
 std::string s_package_name;
 
-// Where the root companion stages libshadowhook_nothing.so when the module
-// was late-loaded and its system/lib64 was never mounted. Empty on a normal
-// install, which leaves the dlopen wrapper inactive.
+// locate helper staged in the target app code_cache by companion
 std::string shadowhook_helper_path() {
     if (s_package_name.empty())
         return {};
 
-    std::string pkg = s_package_name;
-    const size_t colon = pkg.find(':');
-    if (colon != std::string::npos)
-        pkg.resize(colon);
+    const std::string pkg = base_package_name(s_package_name.c_str());
     if (pkg.empty())
         return {};
 
-    char user_dir[32];
-    snprintf(user_dir, sizeof(user_dir), "/data/user/%u",
-             static_cast<unsigned>(getuid() / 100000U));
+    char user_path[PATH_MAX];
+    snprintf(user_path, sizeof(user_path), "/data/user/%u/%s/code_cache/libshadowhook_nothing.so",
+             static_cast<unsigned>(getuid() / 100000U), pkg.c_str());
 
-    std::string path =
-        std::string(user_dir) + "/" + pkg + "/code_cache/libshadowhook_nothing.so";
-    if (access(path.c_str(), R_OK) == 0)
-        return path;
-    LOGD("helper not staged: %s (errno %d)", path.c_str(), errno);
+    char legacy_path[PATH_MAX];
+    snprintf(legacy_path, sizeof(legacy_path), "/data/data/%s/code_cache/libshadowhook_nothing.so",
+             pkg.c_str());
 
-    path = "/data/data/" + pkg + "/code_cache/libshadowhook_nothing.so";
-    if (access(path.c_str(), R_OK) == 0)
-        return path;
-    LOGD("helper not staged: %s (errno %d)", path.c_str(), errno);
-
-    return {};
+    std::string chosen = select_shadowhook_helper_path(user_path, legacy_path);
+    if (chosen.empty())
+        LOGD("helper not staged: %s / %s", user_path, legacy_path);
+    return chosen;
 }
 
 std::mutex s_hook_mutex;
@@ -72,14 +66,14 @@ std::unordered_set<void *> s_hooked_addrs;
 std::unordered_set<std::string> s_hooked_names;
 
 std::mutex s_vk_map_mutex;
-std::unordered_map<std::string, VkProcInterceptor> s_vk_interceptors;
-PFN_vkVoidFunction (*orig_vkGetInstanceProcAddr)(VkInstance, const char *) = nullptr;
+std::unordered_map<std::string, void *> s_vk_interceptors;
+PFN_vkVoidFunction (VKAPI_PTR *orig_vkGetInstanceProcAddr)(VkInstance, const char *) = nullptr;
 
 std::mutex s_egl_map_mutex;
-std::unordered_map<std::string, EglProcInterceptor> s_egl_interceptors;
+std::unordered_map<std::string, void *> s_egl_interceptors;
 __eglMustCastToProperFunctionPointerType (*orig_eglGetProcAddress)(const char *) = nullptr;
 
-PFN_vkVoidFunction hooked_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hooked_vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
     PFN_vkVoidFunction real_fn = orig_vkGetInstanceProcAddr ? orig_vkGetInstanceProcAddr(instance, pName) : nullptr;
     if (!pName || !real_fn) {
         return real_fn;
@@ -90,7 +84,7 @@ PFN_vkVoidFunction hooked_vkGetInstanceProcAddr(VkInstance instance, const char 
         std::lock_guard<std::mutex> lock(s_vk_map_mutex);
         auto it = s_vk_interceptors.find(pName);
         if (it != s_vk_interceptors.end()) {
-            interceptor = it->second;
+            interceptor = reinterpret_cast<VkProcInterceptor>(it->second);
         }
     }
 
@@ -112,7 +106,7 @@ __eglMustCastToProperFunctionPointerType hooked_eglGetProcAddress(const char *pr
         std::lock_guard<std::mutex> lock(s_egl_map_mutex);
         auto it = s_egl_interceptors.find(procname);
         if (it != s_egl_interceptors.end()) {
-            interceptor = it->second;
+            interceptor = reinterpret_cast<EglProcInterceptor>(it->second);
         }
     }
 
@@ -148,6 +142,7 @@ void HookRegistry::init_shadowhook() {
             LOGI("using staged shadowhook helper: %s", s_nothing_path.c_str());
         }
         int res = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, debuggable);
+        throttler_set_nothing_path(nullptr);
         LOGI("shadowhook_init(UNIQUE, debug=%d) -> %d (%s)",
              debuggable ? 1 : 0, res, shadowhook_to_errmsg(res));
     });
@@ -239,7 +234,7 @@ void HookRegistry::register_vk_instance_proc_interceptor(const char *proc_name, 
         return;
     {
         std::lock_guard<std::mutex> lock(s_vk_map_mutex);
-        s_vk_interceptors[proc_name] = interceptor;
+        s_vk_interceptors[proc_name] = reinterpret_cast<void *>(interceptor);
     }
     ensure_vk_instance_proc_hooked();
 }
@@ -257,7 +252,7 @@ void HookRegistry::register_egl_proc_interceptor(const char *proc_name, EglProcI
         return;
     {
         std::lock_guard<std::mutex> lock(s_egl_map_mutex);
-        s_egl_interceptors[proc_name] = interceptor;
+        s_egl_interceptors[proc_name] = reinterpret_cast<void *>(interceptor);
     }
     ensure_egl_proc_hooked();
 }

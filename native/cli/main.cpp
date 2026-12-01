@@ -322,10 +322,45 @@ static bool is_valid_color(const std::string &s) {
     return s == "black" || s == "white" || s == "green" || s == "yellow";
 }
 
+static bool apply_color_option(const ParsedArgs &args, const char *flag, OverlayColor &out, int &rc) {
+    if (!args.has(flag))
+        return false;
+    std::string val = args.get_or(flag, "");
+    if (!is_valid_color(val)) {
+        std::cerr << "error: invalid " << flag << " '" << val << "' (expected black|white|green|yellow)\n";
+        rc = 1;
+        return false;
+    }
+    out = str_to_overlay_color(val.c_str());
+    return true;
+}
+
+static bool apply_opacity_option(const ParsedArgs &args, const char *flag, uint8_t &out, int &rc) {
+    if (!args.has(flag))
+        return false;
+    long op = 0;
+    if (!parse_long_arg(args.get_or(flag, ""), op)) {
+        std::cerr << "error: invalid " << flag << " value\n";
+        rc = 1;
+        return false;
+    }
+    out = static_cast<uint8_t>(std::clamp<long>(op, 0, 100));
+    return true;
+}
+
+static bool has_enable_disable_conflict(const ParsedArgs &args, const char *disable_flag = "--disable") {
+    if (args.has("--enable") && args.has(disable_flag)) {
+        std::cerr << "error: cannot pass both --enable and " << disable_flag << "\n";
+        return true;
+    }
+    return false;
+}
+
 static int handle_set_overlay(const ParsedArgs &args) {
     return with_edit_config(args, "overlay", true, [&](AppConfig &cfg) -> int {
+        if (has_enable_disable_conflict(args))
+            return 1;
         if (args.has("--enable")) cfg.overlay.enabled = true;
-        if (args.has("--disable")) cfg.overlay.enabled = false;
         if (args.has("--align")) {
             std::string val = args.get_or("--align", "");
             if (!is_valid_alignment(val)) {
@@ -342,63 +377,24 @@ static int handle_set_overlay(const ParsedArgs &args) {
             }
             cfg.overlay.font_size = str_to_overlay_font_size(val.c_str());
         }
-        if (args.has("--text-color")) {
-            std::string val = args.get_or("--text-color", "");
-            if (!is_valid_color(val)) {
-                std::cerr << "error: invalid --text-color '" << val << "' (expected black|white|green|yellow)\n";
-                return 1;
-            }
-            cfg.overlay.text_color = str_to_overlay_color(val.c_str());
-        }
-        if (args.has("--bg-color")) {
-            std::string val = args.get_or("--bg-color", "");
-            if (!is_valid_color(val)) {
-                std::cerr << "error: invalid --bg-color '" << val << "' (expected black|white|green|yellow)\n";
-                return 1;
-            }
-            cfg.overlay.bg_color = str_to_overlay_color(val.c_str());
-        }
-        if (args.has("--border-color")) {
-            std::string val = args.get_or("--border-color", "");
-            if (!is_valid_color(val)) {
-                std::cerr << "error: invalid --border-color '" << val << "' (expected black|white|green|yellow)\n";
-                return 1;
-            }
-            cfg.overlay.border_color = str_to_overlay_color(val.c_str());
-        }
-        if (args.has("--shadow-color")) {
-            std::string val = args.get_or("--shadow-color", "");
-            if (!is_valid_color(val)) {
-                std::cerr << "error: invalid --shadow-color '" << val << "' (expected black|white|green|yellow)\n";
-                return 1;
-            }
-            cfg.overlay.shadow_color = str_to_overlay_color(val.c_str());
-        }
 
-        if (args.has("--bg-opacity")) {
-            long op = 0;
-            if (!parse_long_arg(args.get_or("--bg-opacity", ""), op)) {
-                std::cerr << "error: invalid --bg-opacity value\n";
-                return 1;
-            }
-            cfg.overlay.bg_opacity = static_cast<uint8_t>(std::clamp<long>(op, 0, 100));
-        }
-        if (args.has("--border-opacity")) {
-            long op = 0;
-            if (!parse_long_arg(args.get_or("--border-opacity", ""), op)) {
-                std::cerr << "error: invalid --border-opacity value\n";
-                return 1;
-            }
-            cfg.overlay.border_opacity = static_cast<uint8_t>(std::clamp<long>(op, 0, 100));
-        }
-        if (args.has("--shadow-opacity")) {
-            long op = 0;
-            if (!parse_long_arg(args.get_or("--shadow-opacity", ""), op)) {
-                std::cerr << "error: invalid --shadow-opacity value\n";
-                return 1;
-            }
-            cfg.overlay.shadow_opacity = static_cast<uint8_t>(std::clamp<long>(op, 0, 100));
-        }
+        int rc = 0;
+        apply_color_option(args, "--text-color", cfg.overlay.text_color, rc);
+        if (rc != 0) return rc;
+        apply_color_option(args, "--bg-color", cfg.overlay.bg_color, rc);
+        if (rc != 0) return rc;
+        apply_color_option(args, "--border-color", cfg.overlay.border_color, rc);
+        if (rc != 0) return rc;
+        apply_color_option(args, "--shadow-color", cfg.overlay.shadow_color, rc);
+        if (rc != 0) return rc;
+
+        apply_opacity_option(args, "--bg-opacity", cfg.overlay.bg_opacity, rc);
+        if (rc != 0) return rc;
+        apply_opacity_option(args, "--border-opacity", cfg.overlay.border_opacity, rc);
+        if (rc != 0) return rc;
+        apply_opacity_option(args, "--shadow-opacity", cfg.overlay.shadow_opacity, rc);
+        if (rc != 0) return rc;
+
         if (args.has("--interval")) {
             unsigned long ms = 0;
             if (!parse_ulong_arg(args.get_or("--interval", ""), ms)) {
@@ -427,13 +423,15 @@ static int handle_set_overlay(const ParsedArgs &args) {
             std::string tmpl = args.get_or("--template", "%fps% FPS");
             strlcpy(cfg.overlay.custom_template, tmpl.c_str(), sizeof(cfg.overlay.custom_template));
         }
+        if (args.has("--disable")) cfg.overlay.enabled = false;
         return 0;
     });
 }
 
 static int handle_set_fps(const ParsedArgs &args) {
     return with_edit_config(args, "fps", true, [&](AppConfig &cfg) -> int {
-        if (args.has("--disable")) cfg.fps_limit.enabled = false;
+        if (has_enable_disable_conflict(args))
+            return 1;
         if (args.has("--enable")) {
             cfg.fps_limit.enabled = true;
             std::string val = args.get_or("--enable", "");
@@ -456,18 +454,15 @@ static int handle_set_fps(const ParsedArgs &args) {
             cfg.fps_limit.target_fps = static_cast<uint32_t>(fps_val);
             cfg.fps_limit.enabled = true;
         }
+        if (args.has("--disable")) cfg.fps_limit.enabled = false;
         return 0;
     });
 }
 
 static int handle_set_cpu(const ParsedArgs &args) {
     return with_edit_config(args, "cpu", true, [&](AppConfig &cfg) -> int {
-        if (args.has("--disable")) {
-            cfg.affinity.enabled = false;
-            cfg.cpu_quota.enabled = false;
-        }
-        if (args.has("--disable-affinity")) cfg.affinity.enabled = false;
-        if (args.has("--disable-quota")) cfg.cpu_quota.enabled = false;
+        if (has_enable_disable_conflict(args) || has_enable_disable_conflict(args, "--disable-affinity"))
+            return 1;
         if (args.has("--enable")) {
             cfg.affinity.enabled = true;
             std::string val = args.get_or("--enable", "");
@@ -509,6 +504,12 @@ static int handle_set_cpu(const ParsedArgs &args) {
             }
             cfg.cpu_quota.period_us = static_cast<uint32_t>(period);
         }
+        if (args.has("--disable")) {
+            cfg.affinity.enabled = false;
+            cfg.cpu_quota.enabled = false;
+        }
+        if (args.has("--disable-affinity")) cfg.affinity.enabled = false;
+        if (args.has("--disable-quota")) cfg.cpu_quota.enabled = false;
 
         int cores = get_effective_core_count(cfg.affinity);
         cfg.cpu_quota.quota_us = calculate_quota_us(
@@ -519,8 +520,9 @@ static int handle_set_cpu(const ParsedArgs &args) {
 
 static int handle_set_gpu(const ParsedArgs &args) {
     return with_edit_config(args, "GPU spoof", false, [&](AppConfig &cfg) -> int {
+        if (has_enable_disable_conflict(args))
+            return 1;
         if (args.has("--enable")) cfg.gpu_spoof.enabled = true;
-        if (args.has("--disable")) cfg.gpu_spoof.enabled = false;
         if (args.has("--preset")) {
             std::string preset = args.get_or("--preset", "");
             if (get_gpu_preset(preset.c_str(), cfg.gpu_spoof)) {
@@ -555,14 +557,16 @@ static int handle_set_gpu(const ParsedArgs &args) {
             strlcpy(cfg.gpu_spoof.device_manufacturer, args.get_or("--manufacturer", "").c_str(), sizeof(cfg.gpu_spoof.device_manufacturer));
             cfg.gpu_spoof.enabled = true;
         }
+        if (args.has("--disable")) cfg.gpu_spoof.enabled = false;
         return 0;
     });
 }
 
 static int handle_set_resolution(const ParsedArgs &args) {
     return with_edit_config(args, "resolution", true, [&](AppConfig &cfg) -> int {
+        if (has_enable_disable_conflict(args))
+            return 1;
         if (args.has("--enable")) cfg.resolution.enabled = true;
-        if (args.has("--disable")) cfg.resolution.enabled = false;
         if (args.has("--mode")) {
             std::string mode_str = args.get_or("--mode", "auto");
             if (mode_str != "auto" && mode_str != "buffer" && mode_str != "viewport") {
@@ -607,14 +611,16 @@ static int handle_set_resolution(const ParsedArgs &args) {
             std::cerr << "error: both --width and --height must be positive for fixed resolution (or both 0 to clear)\n";
             return 1;
         }
+        if (args.has("--disable")) cfg.resolution.enabled = false;
         return 0;
     });
 }
 
 static int handle_set_texture(const ParsedArgs &args) {
     return with_edit_config(args, "texture", false, [&](AppConfig &cfg) -> int {
+        if (has_enable_disable_conflict(args))
+            return 1;
         if (args.has("--enable")) cfg.texture.enabled = true;
-        if (args.has("--disable")) cfg.texture.enabled = false;
         if (args.has("--downscale")) {
             unsigned long ds = 0;
             if (!parse_ulong_arg(args.get_or("--downscale", ""), ds) || ds < 1 || ds > 16) {
@@ -638,6 +644,7 @@ static int handle_set_texture(const ParsedArgs &args) {
             cfg.texture.force_16bit = (val != "0" && val != "false");
             cfg.texture.enabled = true;
         }
+        if (args.has("--disable")) cfg.texture.enabled = false;
         return 0;
     });
 }

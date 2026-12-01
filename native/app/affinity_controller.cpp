@@ -1,4 +1,5 @@
 #include "affinity_controller.hpp"
+#include "../sys_utils.hpp"
 
 #include <android/log.h>
 #include <unistd.h>
@@ -11,12 +12,7 @@
 namespace throttler {
 
 void AffinityController::setup_cpu_set() {
-    CPU_ZERO(&cpu_set_);
-    for (int i = 0; i < 64; ++i) {
-        if (mask_ & (1ULL << i)) {
-            CPU_SET(i, &cpu_set_);
-        }
-    }
+    sys_utils::fill_cpu_set(mask_, cpu_set_);
 }
 
 bool AffinityController::init(const AppConfig &config) {

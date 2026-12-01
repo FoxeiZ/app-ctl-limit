@@ -1,5 +1,6 @@
 #include "gpu_spoof_controller.hpp"
 #include "hook_registry.hpp"
+#include "jni_utils.hpp"
 
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -24,9 +25,9 @@ namespace throttler {
 namespace {
 
 using GlGetStringFn = const GLubyte *(*)(GLenum);
-using VkGetPhysDevPropsFn = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
-using VkGetPhysDevProps2Fn = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
-using VkGetPhysDevProps2KhrFn = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2KHR *);
+using VkGetPhysDevPropsFn = void (VKAPI_PTR *)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
+using VkGetPhysDevProps2Fn = void (VKAPI_PTR *)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
+using VkGetPhysDevProps2KhrFn = void (VKAPI_PTR *)(VkPhysicalDevice, VkPhysicalDeviceProperties2KHR *);
 
 GlGetStringFn orig_gles2_glGetString = nullptr;
 GlGetStringFn orig_gles3_glGetString = nullptr;
@@ -131,7 +132,7 @@ void apply_spoof_to_vk_properties(VkPhysicalDeviceProperties *pProperties) {
     }
 }
 
-void hooked_vkGetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties *pProperties) {
+VKAPI_ATTR void VKAPI_CALL hooked_vkGetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties *pProperties) {
     auto fn = s_orig_vkGetPhysicalDeviceProperties.load(std::memory_order_acquire);
     if (!fn)
         fn = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties_sym, __ATOMIC_ACQUIRE);
@@ -141,7 +142,7 @@ void hooked_vkGetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhy
     apply_spoof_to_vk_properties(pProperties);
 }
 
-void hooked_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *pProperties) {
+VKAPI_ATTR void VKAPI_CALL hooked_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *pProperties) {
     auto fn = s_orig_vkGetPhysicalDeviceProperties2.load(std::memory_order_acquire);
     if (!fn)
         fn = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties2_sym, __ATOMIC_ACQUIRE);
@@ -153,7 +154,7 @@ void hooked_vkGetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPh
     }
 }
 
-void hooked_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2KHR *pProperties) {
+VKAPI_ATTR void VKAPI_CALL hooked_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2KHR *pProperties) {
     auto fn = s_orig_vkGetPhysicalDeviceProperties2KHR.load(std::memory_order_acquire);
     if (!fn)
         fn = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties2KHR_sym, __ATOMIC_ACQUIRE);
@@ -165,43 +166,33 @@ void hooked_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice, V
     }
 }
 
-PFN_vkVoidFunction intercept_vkGetPhysicalDeviceProperties(PFN_vkVoidFunction real_fn) {
+template <typename Fn>
+PFN_vkVoidFunction record_vk_interceptor(PFN_vkVoidFunction real_fn, Fn hook_fn,
+                                         const char *sym_name, std::atomic<Fn> &slot) {
     if (!real_fn)
         return nullptr;
     auto real_addr = reinterpret_cast<void *>(real_fn);
-    if (real_addr != reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties) &&
-        !HookRegistry::instance().is_hooked_symbol_address("libvulkan.so", "vkGetPhysicalDeviceProperties", real_addr)) {
-        VkGetPhysDevPropsFn expected = nullptr;
-        s_orig_vkGetPhysicalDeviceProperties.compare_exchange_strong(
-            expected, reinterpret_cast<VkGetPhysDevPropsFn>(real_fn), std::memory_order_acq_rel);
+    if (real_addr != reinterpret_cast<void *>(hook_fn) &&
+        !HookRegistry::instance().is_hooked_symbol_address("libvulkan.so", sym_name, real_addr)) {
+        Fn expected = nullptr;
+        slot.compare_exchange_strong(expected, reinterpret_cast<Fn>(real_fn), std::memory_order_acq_rel);
     }
-    return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties);
+    return reinterpret_cast<PFN_vkVoidFunction>(hook_fn);
+}
+
+PFN_vkVoidFunction intercept_vkGetPhysicalDeviceProperties(PFN_vkVoidFunction real_fn) {
+    return record_vk_interceptor(real_fn, hooked_vkGetPhysicalDeviceProperties,
+                                 "vkGetPhysicalDeviceProperties", s_orig_vkGetPhysicalDeviceProperties);
 }
 
 PFN_vkVoidFunction intercept_vkGetPhysicalDeviceProperties2(PFN_vkVoidFunction real_fn) {
-    if (!real_fn)
-        return nullptr;
-    auto real_addr = reinterpret_cast<void *>(real_fn);
-    if (real_addr != reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties2) &&
-        !HookRegistry::instance().is_hooked_symbol_address("libvulkan.so", "vkGetPhysicalDeviceProperties2", real_addr)) {
-        VkGetPhysDevProps2Fn expected = nullptr;
-        s_orig_vkGetPhysicalDeviceProperties2.compare_exchange_strong(
-            expected, reinterpret_cast<VkGetPhysDevProps2Fn>(real_fn), std::memory_order_acq_rel);
-    }
-    return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties2);
+    return record_vk_interceptor(real_fn, hooked_vkGetPhysicalDeviceProperties2,
+                                 "vkGetPhysicalDeviceProperties2", s_orig_vkGetPhysicalDeviceProperties2);
 }
 
 PFN_vkVoidFunction intercept_vkGetPhysicalDeviceProperties2KHR(PFN_vkVoidFunction real_fn) {
-    if (!real_fn)
-        return nullptr;
-    auto real_addr = reinterpret_cast<void *>(real_fn);
-    if (real_addr != reinterpret_cast<void *>(hooked_vkGetPhysicalDeviceProperties2KHR) &&
-        !HookRegistry::instance().is_hooked_symbol_address("libvulkan.so", "vkGetPhysicalDeviceProperties2KHR", real_addr)) {
-        VkGetPhysDevProps2KhrFn expected = nullptr;
-        s_orig_vkGetPhysicalDeviceProperties2KHR.compare_exchange_strong(
-            expected, reinterpret_cast<VkGetPhysDevProps2KhrFn>(real_fn), std::memory_order_acq_rel);
-    }
-    return reinterpret_cast<PFN_vkVoidFunction>(hooked_vkGetPhysicalDeviceProperties2KHR);
+    return record_vk_interceptor(real_fn, hooked_vkGetPhysicalDeviceProperties2KHR,
+                                 "vkGetPhysicalDeviceProperties2KHR", s_orig_vkGetPhysicalDeviceProperties2KHR);
 }
 
 struct SysPropCallbackWrap {
@@ -327,9 +318,46 @@ void GpuSpoofController::install_hooks() {
                     reinterpret_cast<void **>(&orig___system_property_read_callback));
 }
 
+void set_static_build_field(JNIEnv *env, jclass build_cls, const char *field_name, const char *value) {
+    if (!value || value[0] == '\0')
+        return;
+    jfieldID fid = env->GetStaticFieldID(build_cls, field_name, "Ljava/lang/String;");
+    if (jni_utils::clear_if_exception(env, field_name) || !fid)
+        return;
+    jstring jval = env->NewStringUTF(value);
+    if (jni_utils::clear_if_exception(env, "NewStringUTF Build value") || !jval)
+        return;
+    env->SetStaticObjectField(build_cls, fid, jval);
+    jni_utils::clear_if_exception(env, field_name);
+}
+
+void spoof_java_build_fields(const GpuSpoofConfig &cfg) {
+    if (cfg.device_model[0] == '\0' && cfg.device_manufacturer[0] == '\0')
+        return;
+
+    JNIEnv *env = jni_utils::get_jni_env();
+    if (!env)
+        return;
+
+    JniLocalFrame frame(env, 16);
+    if (!frame.ok())
+        return;
+
+    jclass build_cls = env->FindClass("android/os/Build");
+    if (jni_utils::clear_if_exception(env, "FindClass android/os/Build") || !build_cls)
+        return;
+
+    set_static_build_field(env, build_cls, "MODEL", cfg.device_model);
+    set_static_build_field(env, build_cls, "MANUFACTURER", cfg.device_manufacturer);
+    LOGI("spoofed android.os.Build fields via JNI (model=%s, manufacturer=%s)",
+         cfg.device_model[0] ? cfg.device_model : "<unchanged>",
+         cfg.device_manufacturer[0] ? cfg.device_manufacturer : "<unchanged>");
+}
+
 void GpuSpoofController::post_specialize() {
     if (config_.enabled) {
         install_hooks();
+        spoof_java_build_fields(config_);
     }
 }
 

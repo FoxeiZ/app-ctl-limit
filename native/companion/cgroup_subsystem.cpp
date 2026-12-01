@@ -1,13 +1,11 @@
 #include "cgroup_subsystem.hpp"
+#include "../sys_utils.hpp"
 
 #include <algorithm>
 #include <android/log.h>
-#include <cerrno>
-#include <fcntl.h>
 #include <fstream>
 #include <sstream>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #define TAG "ZygiskThrottlerCgroup"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
@@ -18,25 +16,11 @@
 namespace throttler {
 
 bool CgroupSubsystem::write_file(const std::string &path, const std::string &content) {
-    int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
-    if (fd < 0) {
-        LOGW("failed to open for write: %s", path.c_str());
+    if (!sys_utils::write_sysfs_file(path, content)) {
+        LOGW("failed to write sysfs file: %s", path.c_str());
         return false;
     }
-    ssize_t written = write(fd, content.c_str(), content.length());
-    close(fd);
-    return written == static_cast<ssize_t>(content.length());
-}
-
-static bool create_dir_if_missing(const std::string &dir_path) {
-    if (mkdir(dir_path.c_str(), 0755) == 0) {
-        return true;
-    }
-    if (errno == EEXIST) {
-        struct stat st;
-        return stat(dir_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-    }
-    return false;
+    return true;
 }
 
 static bool has_exact_controller_token(const std::string &controllers, const char *target) {
@@ -86,7 +70,7 @@ bool CgroupSubsystem::init() {
 
     if (is_v2_) {
         bool v2_ok = write_file("/sys/fs/cgroup/cgroup.subtree_control", "+cpu") &&
-                     create_dir_if_missing(base_path_) &&
+                     sys_utils::ensure_sysfs_dir(base_path_) &&
                      write_file(base_path_ + "/cgroup.subtree_control", "+cpu");
         if (!v2_ok) {
             struct stat st;
@@ -101,7 +85,7 @@ bool CgroupSubsystem::init() {
         }
     }
 
-    if (!is_v2_ && !create_dir_if_missing(base_path_)) {
+    if (!is_v2_ && !sys_utils::ensure_sysfs_dir(base_path_)) {
         LOGE("failed to create cgroup v1 base directory: %s", base_path_.c_str());
         return false;
     }
@@ -111,7 +95,7 @@ bool CgroupSubsystem::init() {
 
 bool CgroupSubsystem::setup_v2_hierarchy(const std::string &pkg, uint32_t quota_us, uint32_t period_us) {
     std::string app_dir = base_path_ + "/" + pkg;
-    if (!create_dir_if_missing(app_dir)) {
+    if (!sys_utils::ensure_sysfs_dir(app_dir)) {
         LOGE("failed to create cgroup v2 directory: %s", app_dir.c_str());
         return false;
     }
@@ -131,7 +115,7 @@ bool CgroupSubsystem::setup_v2_hierarchy(const std::string &pkg, uint32_t quota_
 bool CgroupSubsystem::setup_v1_hierarchy(const std::string &pkg, uint32_t quota_us, uint32_t period_us,
                                          uint32_t utilization_percent) {
     std::string app_dir = base_path_ + "/" + pkg;
-    if (!create_dir_if_missing(app_dir)) {
+    if (!sys_utils::ensure_sysfs_dir(app_dir)) {
         LOGE("failed to create cgroup v1 directory: %s", app_dir.c_str());
         return false;
     }

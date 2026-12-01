@@ -1,4 +1,5 @@
 #include "fps_limiter_controller.hpp"
+#include "../sys_utils.hpp"
 #include "../types.hpp"
 #include "fps_overlay_controller.hpp"
 #include "resolution_controller.hpp"
@@ -40,12 +41,6 @@ void fps_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     } else if (s_old_sa.sa_handler && s_old_sa.sa_handler != SIG_DFL && s_old_sa.sa_handler != SIG_IGN) {
         s_old_sa.sa_handler(sig);
     }
-}
-
-inline uint64_t get_monotonic_ns() {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
 }
 
 void sleep_until_ns(uint64_t target_ns) {
@@ -183,7 +178,7 @@ void FpsLimiterController::pace_frame(bool is_fallback_surface) {
         cur_target = target_fps_.load(std::memory_order_acquire);
         effective_target = is_enabled ? cur_target : 0;
 
-        now_ns = get_monotonic_ns();
+        now_ns = sys_utils::get_monotonic_ns();
         if (last_presentation_ns_ == 0) {
             last_presentation_ns_ = now_ns;
             last_log_ns_ = now_ns;
@@ -224,7 +219,7 @@ void FpsLimiterController::pace_frame(bool is_fallback_surface) {
         std::lock_guard<std::mutex> lock(mutex_);
         frame_count_++;
         fps_window_frames_++;
-        uint64_t current_ns = (sleep_target_ns > 0) ? get_monotonic_ns() : now_ns;
+        uint64_t current_ns = (sleep_target_ns > 0) ? sys_utils::get_monotonic_ns() : now_ns;
 
         // update overlay metrics window every 500ms
         uint64_t window_elapsed_ns = (current_ns > fps_window_start_ns_) ? (current_ns - fps_window_start_ns_) : 0;

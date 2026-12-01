@@ -1,4 +1,5 @@
 #include "fps_overlay_controller.hpp"
+#include "../sys_utils.hpp"
 #include "fps_limiter_controller.hpp"
 #include "fps_overlay_dex.hpp"
 #include "hidden_api.hpp"
@@ -72,6 +73,9 @@ void FpsOverlayController::shutdown() {
         }
         last_activity_weak_ = nullptr;
     }
+    configure_mid_ = nullptr;
+    update_text_mid_ = nullptr;
+    hide_mid_ = nullptr;
     dex_loaded_ = false;
     style_dirty_ = true;
 }
@@ -219,18 +223,12 @@ void FpsOverlayController::reload_config_if_needed_locked(JNIEnv *env) {
          is_enabled ? 1 : 0, config_.custom_template);
 }
 
-static inline uint64_t get_time_ns() {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
-}
-
 void FpsOverlayController::on_frame(double actual_fps, double frame_time_ms, uint32_t target_fps) {
     if (!has_overlay_reload_flag()) {
         if (!enabled_.load(std::memory_order_acquire))
             return;
         uint64_t next_ns = next_update_ns_.load(std::memory_order_acquire);
-        if (next_ns != 0 && get_time_ns() < next_ns) {
+        if (next_ns != 0 && sys_utils::get_monotonic_ns() < next_ns) {
             return;
         }
     }
@@ -245,7 +243,7 @@ void FpsOverlayController::on_frame(double actual_fps, double frame_time_ms, uin
     if (!enabled_.load(std::memory_order_acquire))
         return;
 
-    uint64_t now_ns = get_time_ns();
+    uint64_t now_ns = sys_utils::get_monotonic_ns();
     uint64_t min_interval_ns = static_cast<uint64_t>(config_.update_interval_ms) * 1000000ULL;
     if (last_update_ns_ != 0 && (now_ns - last_update_ns_) < min_interval_ns) {
         return;

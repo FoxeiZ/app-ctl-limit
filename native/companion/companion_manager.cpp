@@ -1,4 +1,5 @@
 #include "companion_manager.hpp"
+#include "helper_staging.hpp"
 #include "../ipc_io.hpp"
 
 #include <android/log.h>
@@ -35,42 +36,10 @@ static bool is_safe_package_name(const char *pkg) {
 
 namespace {
 
-std::string base_package_name(const char *process_name) {
-    std::string name = process_name ? process_name : "";
-    const size_t colon = name.find(':');
-    return colon == std::string::npos ? name : name.substr(0, colon);
-}
-
-bool copy_file(const char *src, const char *dst) {
-    int in = open(src, O_RDONLY | O_CLOEXEC);
-    if (in < 0)
-        return false;
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (out < 0) {
-        close(in);
-        return false;
-    }
-
-    char buf[4096];
-    bool ok = true;
-    ssize_t n;
-    while ((n = read(in, buf, sizeof(buf))) > 0) {
-        if (!write_exact(out, buf, static_cast<size_t>(n))) {
-            ok = false;
-            break;
-        }
-    }
-    if (n < 0)
-        ok = false;
-    close(in);
-    close(out);
-    if (!ok)
-        unlink(dst);
-    return ok;
-}
-
-// Zygisk-injected processes can be 32- or 64-bit; pick the matching helper.
+// zygisk-injected processes can be 32- or 64-bit; pick the matching helper
 bool target_is_64bit(int32_t pid) {
+    if (pid <= 0)
+        return true;
     char path[64];
     char exe[PATH_MAX];
     snprintf(path, sizeof(path), "/proc/%d/exe", pid);
@@ -81,63 +50,15 @@ bool target_is_64bit(int32_t pid) {
     return strstr(exe, "64") != nullptr;
 }
 
-// Locate the helper in whichever installed module ships it.
-bool find_shadowhook_helper(char *out, size_t out_size, bool is_64bit) {
-    DIR *dir = opendir("/data/adb/modules");
-    if (!dir)
-        return false;
-
-    const char *abi = is_64bit ? "lib64" : "lib";
-    bool found = false;
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != nullptr) {
-        if (entry->d_name[0] == '.')
-            continue;
-        snprintf(out, out_size, "/data/adb/modules/%s/system/%s/libshadowhook_nothing.so",
-                 entry->d_name, abi);
-        if (access(out, R_OK) == 0) {
-            found = true;
-            break;
-        }
-    }
-    closedir(dir);
-    return found;
-}
-
-// Temporary-root support: KernelSU loaded after boot skips post-fs-data, so the
-// module's system/lib64 never reaches /system/lib64 and ShadowHook cannot
-// dlopen("libshadowhook_nothing.so") by name ("Init linker mod failed").
-// Stage a copy inside the target app's code_cache; the app maps it before
-// shadowhook_init(). On an early-mounted install the helper is already visible
-// and this returns without touching the app.
+// stage helper into code_cache so persistent and temporary root share one path
 bool ensure_shadowhook_helper(const char *package_name, int32_t uid, int32_t pid) {
-    if (access("/system/lib64/libshadowhook_nothing.so", R_OK) == 0)
-        return true;
-
-    char src[PATH_MAX];
-    if (!find_shadowhook_helper(src, sizeof(src), target_is_64bit(pid)))
-        return false;
-
-    const std::string pkg = base_package_name(package_name);
-    if (pkg.empty())
-        return false;
-
-    const int32_t user = uid >= 0 ? uid / 100000 : 0;
-    char dst[PATH_MAX];
-    snprintf(dst, sizeof(dst), "/data/user/%d/%s/code_cache/libshadowhook_nothing.so", user, pkg.c_str());
-
-    struct stat st;
-    if (stat(dst, &st) == 0 && st.st_size > 0)
-        return true;
-
-    if (!copy_file(src, dst)) {
-        snprintf(dst, sizeof(dst), "/data/data/%s/code_cache/libshadowhook_nothing.so", pkg.c_str());
-        if (!copy_file(src, dst))
-            return false;
-    }
-    chmod(dst, 0644);
-    LOGI("staged shadowhook helper for %s: %s", pkg.c_str(), dst);
-    return true;
+    const bool is_64bit = target_is_64bit(pid);
+    return ensure_shadowhook_helper_with_roots("/data/adb/modules",
+                                              "/data/user",
+                                              "/data/data",
+                                              package_name,
+                                              uid,
+                                              is_64bit);
 }
 
 } // namespace

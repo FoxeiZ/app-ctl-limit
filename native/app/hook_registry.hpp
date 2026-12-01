@@ -4,9 +4,25 @@
 #include <EGL/egl.h>
 #include <vulkan/vulkan.h>
 
+#include <atomic>
+#include <cstring>
+#include <pthread.h>
 #include <string>
 
 namespace throttler {
+
+inline bool is_hwui_render_thread() {
+    thread_local int cached = -1;
+    if (cached < 0) {
+        char name[32] = { 0 };
+        if (pthread_getname_np(pthread_self(), name, sizeof(name)) == 0) {
+            cached = (strcmp(name, "RenderThread") == 0) ? 1 : 0;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached == 1;
+}
 
 using VkProcInterceptor = PFN_vkVoidFunction (*)(PFN_vkVoidFunction real_fn);
 using EglProcInterceptor = __eglMustCastToProperFunctionPointerType (*)(__eglMustCastToProperFunctionPointerType real_fn);
@@ -38,6 +54,19 @@ private:
     void ensure_vk_instance_proc_hooked();
     void ensure_egl_proc_hooked();
 };
+
+template <typename Fn>
+__eglMustCastToProperFunctionPointerType record_egl_interceptor(
+    const char *lib_name, const char *sym_name,
+    __eglMustCastToProperFunctionPointerType real_fn, Fn hook_fn, std::atomic<Fn> &slot) {
+    auto real_addr = reinterpret_cast<void *>(real_fn);
+    if (real_addr && real_addr != reinterpret_cast<void *>(hook_fn) &&
+        !HookRegistry::instance().is_hooked_symbol_address(lib_name, sym_name, real_addr)) {
+        Fn expected = nullptr;
+        slot.compare_exchange_strong(expected, reinterpret_cast<Fn>(real_fn), std::memory_order_acq_rel);
+    }
+    return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(hook_fn);
+}
 
 } // namespace throttler
 
