@@ -106,7 +106,7 @@ jobs:
         run: uv sync --locked
 
       - name: Cache Android NDK
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ${{ env.ANDROID_HOME }}/ndk/${{ steps.cfg.outputs.ndk_ver }}
