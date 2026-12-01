@@ -1,6 +1,6 @@
 # Zygisk Throttler (`app-ctl-limit`)
 
-A Magisk / KernelSU / APatch Zygisk module for per-application resource throttling, monotonic FPS pacing, in-process HUD overlay, GPU/device identity spoofing, resolution scaling, and OpenGL ES texture control on Android 12–15 (`arm64-v8a`).
+A Magisk / KernelSU / APatch Zygisk module for per-application resource throttling, monotonic FPS pacing, in-process HUD overlay, GPU/device identity spoofing, resolution scaling, and OpenGL ES texture control on Android 12–15 (`arm64-v8a` / `armeabi-v7a`).
 
 ## Features
 
@@ -23,22 +23,26 @@ A Magisk / KernelSU / APatch Zygisk module for per-application resource throttli
 
 ## Temporary root / late-loaded KernelSU
 
-When KernelSU (or another LKM) is loaded **after** boot, the kernel skips the
-`post-fs-data` stage, so the module's `system/lib64` is never mounted into
-`/system/lib64`. CPU affinity and cpuset rules still work, but ShadowHook
-cannot find `libshadowhook_nothing.so` and every graphics hook fails with
-`Init linker mod failed` (errno 12).
+### ShadowHook helper staging (persistent root and temporary root)
 
-The module handles this automatically:
+The module packages `libshadowhook_nothing.so` under `helper/` inside the module
+directory rather than mounting it into `/system/lib*` or modifying
+`/system/etc/public.libraries.txt`:
 
 - the root companion stages `libshadowhook_nothing.so` into the target app's
-  `code_cache` the first time the app is specialised;
+  `code_cache` during specialization (and refreshes it when size or `mtime` changes);
 - the app redirects ShadowHook's single `dlopen("libshadowhook_nothing.so")`
-  to that copy (`-Wl,--wrap=dlopen`), so the helper is still loaded fresh and
-  ShadowHook's linker scan stays valid.
+  to that copy (`-Wl,--wrap=dlopen`), so both persistent-root and temporary-root
+  setups share the exact same path;
+- `uninstall.sh` removes staged `code_cache/libshadowhook_nothing.so` files on
+  module removal.
 
-Early-mounted installs are unaffected: the redirect stays inactive while the
-helper is already present in `/system/lib64`.
+When KernelSU (or another LKM) is loaded **after** boot and `/system/bin` is
+not mounted, invoke `zctl` using its module path:
+
+```bash
+adb shell su -c "/data/adb/modules/zygisk_throttler/system/bin/zctl list"
+```
 
 CPU quota additionally needs a kernel that exposes `cpu.cfs_quota_us`
 (cgroup v1) or `cpu.max` (v2). Some MediaTek kernels ship `cpuctl` without CFS

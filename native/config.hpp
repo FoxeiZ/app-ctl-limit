@@ -11,6 +11,7 @@ namespace throttler {
 
 constexpr const char *DEFAULT_CONFIG_PATH = "/data/adb/modules/zygisk_throttler/config.json";
 
+std::string base_package_name(const char *process_name);
 uint64_t parse_cores_mask(const char *cores_str);
 std::string format_cores_list(uint64_t mask);
 int count_mask_cores(uint64_t mask);
@@ -50,7 +51,7 @@ private:
     struct FileStamp {
         time_t sec = 0;
         long nsec = 0;
-        ino_t ino = 0;
+        uint64_t ino = 0;
         bool valid = false;
 
         bool operator==(const FileStamp &other) const {

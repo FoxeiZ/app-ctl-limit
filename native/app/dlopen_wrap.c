@@ -18,21 +18,23 @@
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <string.h>
 
 extern void *__real_dlopen(const char *filename, int flags);
 
-static const char *g_nothing_path = NULL;
+static _Atomic(const char *) g_nothing_path = NULL;
 
 void throttler_set_nothing_path(const char *path) {
-    g_nothing_path = path;
+    atomic_store_explicit(&g_nothing_path, path, memory_order_release);
 }
 
 void *__wrap_dlopen(const char *filename, int flags) {
-    if (filename != NULL && g_nothing_path != NULL &&
+    const char *redirect = atomic_load_explicit(&g_nothing_path, memory_order_acquire);
+    if (filename != NULL && redirect != NULL &&
         strcmp(filename, "libshadowhook_nothing.so") == 0) {
-        void *handle = __real_dlopen(g_nothing_path, flags);
+        void *handle = __real_dlopen(redirect, flags);
         if (handle != NULL)
             return handle;
     }

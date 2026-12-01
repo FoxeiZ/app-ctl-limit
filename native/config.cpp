@@ -2,6 +2,7 @@
 #include "thirdparty/cJSON/cJSON.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -38,6 +39,12 @@ static size_t strlcpy(char *dst, const char *src, size_t size) {
 #endif
 
 namespace throttler {
+
+std::string base_package_name(const char *process_name) {
+    std::string name = process_name ? process_name : "";
+    const size_t colon = name.find(':');
+    return colon == std::string::npos ? name : name.substr(0, colon);
+}
 
 uint64_t parse_cores_mask(const char *cores_str) {
     if (!cores_str || strlen(cores_str) == 0) return 0;
@@ -623,12 +630,14 @@ bool ConfigManager::save_to_file(const std::string &path) {
     if (!json_out) return false;
 
     // atomic file write using PID-scoped temp file, full error checks, and rename
+    static std::atomic<uint64_t> s_save_seq { 0 };
+    const uint64_t seq = s_save_seq.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     int pid = _getpid();
 #else
     int pid = static_cast<int>(getpid());
 #endif
-    std::string tmp_path = path + ".tmp." + std::to_string(pid);
+    std::string tmp_path = path + ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
     FILE *fp = fopen(tmp_path.c_str(), "w");
     if (!fp) {
         free(json_out);

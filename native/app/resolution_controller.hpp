@@ -9,6 +9,7 @@
 #include <jni.h>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace throttler {
 
@@ -43,14 +44,24 @@ public:
     }
     bool is_target_dimension(int32_t w, int32_t h) const;
     bool is_target_dimension_approx(int32_t w, int32_t h, int32_t tolerance = 2) const;
+    bool resolve_expanded_dimensions(int32_t w, int32_t h, int32_t &out_orig_w, int32_t &out_orig_h) const;
 
     void on_frame();
+    void on_pre_egl_swap(void *egl_display, void *egl_surface);
 
 private:
+    struct SurfaceDimPair {
+        int32_t orig_w = 0;
+        int32_t orig_h = 0;
+        int32_t scaled_w = 0;
+        int32_t scaled_h = 0;
+    };
+
     ResolutionController() = default;
 
     mutable std::mutex mutex_;
     std::atomic<bool> enabled_ { false };
+    std::atomic<bool> hooks_installed_ { false };
     std::atomic<ResolutionMode> atomic_mode_ { ResolutionMode::AUTO };
     std::atomic<int32_t> atomic_orig_w_ { 0 };
     std::atomic<int32_t> atomic_orig_h_ { 0 };
@@ -58,7 +69,6 @@ private:
     std::atomic<int32_t> atomic_scaled_h_ { 0 };
     ResolutionConfig config_;
     std::string package_name_;
-    bool hooks_installed_ = false;
 
     ANativeWindow *active_window_ = nullptr;
     std::atomic<bool> res_dirty_ { false };
@@ -67,12 +77,15 @@ private:
     int32_t format_ = 0;
     int32_t scaled_w_ = 0;
     int32_t scaled_h_ = 0;
+    std::vector<SurfaceDimPair> surface_pairs_;
 
     jclass hook_class_ = nullptr;
     jmethodID apply_resolution_mid_ = nullptr;
     bool dex_loaded_ = false;
 
     void sync_atomics_locked();
+    void record_surface_pair_locked(int32_t w, int32_t h);
+    int32_t compute_scaled_dim_locked(int32_t queried, int32_t orig_dim, int32_t scaled_dim, int32_t fixed_dim) const;
     int32_t get_scaled_width_locked(int32_t base_width) const;
     int32_t get_scaled_height_locked(int32_t base_height) const;
     bool load_dex_class_locked(JNIEnv *env);

@@ -1,8 +1,8 @@
 #include "cpuset_subsystem.hpp"
 #include "../config.hpp"
+#include "../sys_utils.hpp"
 
 #include <android/log.h>
-#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -17,12 +17,7 @@
 namespace throttler {
 
 bool CpusetSubsystem::write_file(const std::string &path, const std::string &content) {
-    int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
-    if (fd < 0)
-        return false;
-    ssize_t written = write(fd, content.c_str(), content.length());
-    close(fd);
-    return written == static_cast<ssize_t>(content.length());
+    return sys_utils::write_sysfs_file(path, content);
 }
 
 std::string CpusetSubsystem::read_file(const std::string &path) {
@@ -40,17 +35,6 @@ std::string CpusetSubsystem::read_file(const std::string &path) {
     return std::string(buf);
 }
 
-static bool create_dir_if_missing(const std::string &dir_path) {
-    if (mkdir(dir_path.c_str(), 0755) == 0) {
-        return true;
-    }
-    if (errno == EEXIST) {
-        struct stat st;
-        return stat(dir_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-    }
-    return false;
-}
-
 bool CpusetSubsystem::init() {
     struct stat st;
     if (stat("/dev/cpuset", &st) != 0) {
@@ -59,7 +43,7 @@ bool CpusetSubsystem::init() {
         return false;
     }
 
-    if (!create_dir_if_missing(base_path_)) {
+    if (!sys_utils::ensure_sysfs_dir(base_path_)) {
         LOGE("failed to create cpuset dir: %s", base_path_.c_str());
         available_ = false;
         return false;
@@ -94,7 +78,7 @@ bool CpusetSubsystem::apply_to_process(int pid, const AppConfig &config) {
 
     const std::string &pkg = config.package_name;
     std::string app_dir = base_path_ + "/" + pkg;
-    if (!create_dir_if_missing(app_dir)) {
+    if (!sys_utils::ensure_sysfs_dir(app_dir)) {
         LOGE("failed to create app cpuset dir: %s", app_dir.c_str());
         return false;
     }

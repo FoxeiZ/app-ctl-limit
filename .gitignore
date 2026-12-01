@@ -12,6 +12,7 @@ local.properties
 /output
 /release
 /test_dumps
+/docs
 *.dump
 __pycache__/
 *.pyc

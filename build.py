@@ -209,7 +209,7 @@ def get_device_abi(device: str | None = None) -> str:
     return exec_out(cmd)
 
 
-SUPPORTED_ABIS = ["arm64-v8a"]
+SUPPORTED_ABIS = ["arm64-v8a", "armeabi-v7a"]
 
 
 def deploy(target: str, device: str | None, abi: str | None, dest: str, build_type: str | None = None):
@@ -457,8 +457,9 @@ def build_zip(args: Namespace):
     build_java_dex(force=args.force)
     for abi in SUPPORTED_ABIS:
         build_all(abi=abi, plat=PLATFORM, build_type=build_type, force=args.force)
-    # build 32-bit shadowhook_nothing helper so 32-bit zygote can resolve it safely
-    build_target("shadowhook_nothing", "armeabi-v7a", plat=PLATFORM, build_type=build_type)
+    # build 32-bit shadowhook_nothing helper when armeabi-v7a is omitted from SUPPORTED_ABIS
+    if "armeabi-v7a" not in SUPPORTED_ABIS:
+        build_target("shadowhook_nothing", "armeabi-v7a", plat=PLATFORM, build_type=build_type)
 
     module_path = OUTPUT_DIR / "module" / BUILD_DIR_NAME
     module_template = ROOT_DIR / "template"
@@ -538,12 +539,13 @@ def build_zip(args: Namespace):
             )
         )
         expected_artifacts.append((BIN_OUTPUT_DIR / abi / "zctl", module_path / "bin" / abi / "zctl"))
-    expected_artifacts.append(
-        (
-            LIB_OUTPUT_DIR / "armeabi-v7a" / "libshadowhook_nothing.so",
-            module_path / "lib" / "armeabi-v7a" / "libshadowhook_nothing.so",
+    if "armeabi-v7a" not in SUPPORTED_ABIS:
+        expected_artifacts.append(
+            (
+                LIB_OUTPUT_DIR / "armeabi-v7a" / "libshadowhook_nothing.so",
+                module_path / "lib" / "armeabi-v7a" / "libshadowhook_nothing.so",
+            )
         )
-    )
     for src_file, dst_file in expected_artifacts:
         if not src_file.exists():
             raise FileNotFoundError(f"expected native build artifact not found: {src_file}")

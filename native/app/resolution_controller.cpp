@@ -8,7 +8,7 @@
 #include "thirdparty/cJSON/cJSON.h"
 
 #include <EGL/egl.h>
-#include <GLES2/gl2.h>
+#include <GLES3/gl3.h>
 #include <algorithm>
 #include <android/api-level.h>
 #include <android/log.h>
@@ -37,19 +37,87 @@ using EglCreateWindowSurfaceFn = EGLSurface (*)(EGLDisplay, EGLConfig, EGLNative
 using EglQuerySurfaceFn = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint *);
 using EglMakeCurrentFn = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
 using ANativeWindowFromSurfaceFn = ANativeWindow *(*)(JNIEnv *, jobject);
-using VkCreateAndroidSurfaceKHRFn = VkResult (*)(VkInstance, const VkAndroidSurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *);
+using VkCreateAndroidSurfaceKHRFn = VkResult (VKAPI_PTR *)(VkInstance, const VkAndroidSurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *);
 using SurfaceSetScalingModeFn = int (*)(void *, int);
 using GlViewportFn = void (*)(GLint, GLint, GLsizei, GLsizei);
 using GlScissorFn = void (*)(GLint, GLint, GLsizei, GLsizei);
 using GlBindFramebufferFn = void (*)(GLenum, GLuint);
 using GlGetIntegervFn = void (*)(GLenum, GLint *);
 
-SurfaceSetScalingModeFn s_surface_setScalingMode = nullptr;
-WindowRefFn s_nw_acquire = nullptr;
-WindowRefFn s_nw_release = nullptr;
+#if defined(__LP64__)
+constexpr const char *kSysLibDir = "/system/lib64/";
+#else
+constexpr const char *kSysLibDir = "/system/lib/";
+#endif
+
+std::atomic<SurfaceSetScalingModeFn> s_surface_setScalingMode { nullptr };
+std::atomic<WindowRefFn> s_nw_acquire { nullptr };
+std::atomic<WindowRefFn> s_nw_release { nullptr };
+std::atomic<GetDimensionFn> s_helper_getWidth { nullptr };
+std::atomic<GetDimensionFn> s_helper_getHeight { nullptr };
+std::atomic<GetDimensionFn> s_helper_getFormat { nullptr };
+std::atomic<SetBuffersGeometryFn> s_helper_setBuffersGeometry { nullptr };
+std::atomic<int> s_api_level { 0 };
+
+void *open_loaded_syslib(const char *soname) {
+    void *h = dlopen(soname, RTLD_NOW | RTLD_NOLOAD);
+    if (!h) {
+        std::string full = std::string(kSysLibDir) + soname;
+        h = dlopen(full.c_str(), RTLD_NOW | RTLD_NOLOAD);
+    }
+    return h;
+}
+
+void ensure_runtime_helpers() {
+    if (!s_nw_acquire.load(std::memory_order_acquire) || !s_helper_getWidth.load(std::memory_order_acquire)) {
+        const char *libs[] = { "libnativewindow.so", "libandroid.so" };
+        for (const char *lib : libs) {
+            void *h = open_loaded_syslib(lib);
+            if (!h)
+                continue;
+            if (!s_nw_acquire.load(std::memory_order_acquire)) {
+                if (auto fn = reinterpret_cast<WindowRefFn>(dlsym(h, "ANativeWindow_acquire")))
+                    s_nw_acquire.store(fn, std::memory_order_release);
+            }
+            if (!s_nw_release.load(std::memory_order_acquire)) {
+                if (auto fn = reinterpret_cast<WindowRefFn>(dlsym(h, "ANativeWindow_release")))
+                    s_nw_release.store(fn, std::memory_order_release);
+            }
+            if (!s_helper_getWidth.load(std::memory_order_acquire)) {
+                if (auto fn = reinterpret_cast<GetDimensionFn>(dlsym(h, "ANativeWindow_getWidth")))
+                    s_helper_getWidth.store(fn, std::memory_order_release);
+            }
+            if (!s_helper_getHeight.load(std::memory_order_acquire)) {
+                if (auto fn = reinterpret_cast<GetDimensionFn>(dlsym(h, "ANativeWindow_getHeight")))
+                    s_helper_getHeight.store(fn, std::memory_order_release);
+            }
+            if (!s_helper_getFormat.load(std::memory_order_acquire)) {
+                if (auto fn = reinterpret_cast<GetDimensionFn>(dlsym(h, "ANativeWindow_getFormat")))
+                    s_helper_getFormat.store(fn, std::memory_order_release);
+            }
+            if (!s_helper_setBuffersGeometry.load(std::memory_order_acquire)) {
+                if (auto fn = reinterpret_cast<SetBuffersGeometryFn>(dlsym(h, "ANativeWindow_setBuffersGeometry")))
+                    s_helper_setBuffersGeometry.store(fn, std::memory_order_release);
+            }
+            dlclose(h);
+        }
+    }
+
+    if (!s_surface_setScalingMode.load(std::memory_order_acquire)) {
+        if (void *gui_handle = open_loaded_syslib("libgui.so")) {
+            if (auto fn = reinterpret_cast<SurfaceSetScalingModeFn>(dlsym(gui_handle, "_ZN7android7Surface14setScalingModeEi"))) {
+                s_surface_setScalingMode.store(fn, std::memory_order_release);
+                LOGI("resolved Surface::setScalingMode: %p", fn);
+            }
+            dlclose(gui_handle);
+        }
+    }
+}
 
 thread_local GLuint t_bound_draw_fbo = 0;
 thread_local bool t_fbo_tracked = false;
+thread_local bool t_clamped_fbo0_this_frame = false;
+thread_local bool t_bypass_query_filter = false;
 
 SetBuffersGeometryFn orig_nw_setBuffersGeometry = nullptr;
 SetBuffersGeometryFn orig_android_setBuffersGeometry = nullptr;
@@ -60,10 +128,6 @@ GetDimensionFn orig_android_getWidth = nullptr;
 GetDimensionFn orig_nw_getHeight = nullptr;
 GetDimensionFn orig_android_getHeight = nullptr;
 
-GetDimensionFn orig_nw_getFormat = nullptr;
-GetDimensionFn orig_android_getFormat = nullptr;
-
-ANativeWindowFromSurfaceFn orig_nw_fromSurface = nullptr;
 ANativeWindowFromSurfaceFn orig_android_fromSurface = nullptr;
 
 EglCreateWindowSurfaceFn orig_eglCreateWindowSurface = nullptr;
@@ -74,11 +138,21 @@ EglQuerySurfaceFn orig_adreno_eglQuerySurface = nullptr;
 EglQuerySurfaceFn orig_mali_eglQuerySurface = nullptr;
 EglMakeCurrentFn orig_eglMakeCurrent = nullptr;
 
+std::atomic<EglCreateWindowSurfaceFn> s_orig_eglCreateWindowSurface_gpa { nullptr };
+std::atomic<EglQuerySurfaceFn> s_orig_eglQuerySurface_gpa { nullptr };
+std::atomic<EglMakeCurrentFn> s_orig_eglMakeCurrent_gpa { nullptr };
+
 VkCreateAndroidSurfaceKHRFn orig_vkCreateAndroidSurfaceKHR = nullptr;
 
 GlViewportFn orig_glViewport = nullptr;
 GlScissorFn orig_glScissor = nullptr;
 GlBindFramebufferFn orig_glBindFramebuffer = nullptr;
+GlViewportFn orig_gl3Viewport = nullptr;
+GlScissorFn orig_gl3Scissor = nullptr;
+GlBindFramebufferFn orig_gl3BindFramebuffer = nullptr;
+std::atomic<GlViewportFn> s_orig_glViewport_gpa { nullptr };
+std::atomic<GlScissorFn> s_orig_glScissor_gpa { nullptr };
+std::atomic<GlBindFramebufferFn> s_orig_glBindFramebuffer_gpa { nullptr };
 std::atomic<GlGetIntegervFn> orig_glGetIntegerv { nullptr };
 
 GLint get_current_draw_fbo() {
@@ -107,42 +181,65 @@ EGLBoolean hooked_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface rea
     // invalidate cached thread-local FBO tracking when EGLContext changes on this thread
     t_fbo_tracked = false;
     t_bound_draw_fbo = 0;
-    return orig_eglMakeCurrent ? orig_eglMakeCurrent(dpy, draw, read, ctx) : EGL_TRUE;
+    t_clamped_fbo0_this_frame = false;
+    auto fn = s_orig_eglMakeCurrent_gpa.load(std::memory_order_acquire);
+    if (!fn)
+        fn = orig_eglMakeCurrent;
+    return fn ? fn(dpy, draw, read, ctx) : EGL_TRUE;
 }
 
-void hooked_glBindFramebuffer(GLenum target, GLuint framebuffer) {
+void handle_glBindFramebuffer(GLenum target, GLuint framebuffer, GlBindFramebufferFn orig_fn) {
     if (target == GL_FRAMEBUFFER || target == 0x8CA9 /* GL_DRAW_FRAMEBUFFER */) {
         t_bound_draw_fbo = framebuffer;
         t_fbo_tracked = true;
     }
-    if (orig_glBindFramebuffer) {
-        orig_glBindFramebuffer(target, framebuffer);
+    if (orig_fn) {
+        orig_fn(target, framebuffer);
     }
 }
 
+void hooked_glBindFramebuffer(GLenum target, GLuint framebuffer) {
+    auto fn = s_orig_glBindFramebuffer_gpa.load(std::memory_order_acquire);
+    handle_glBindFramebuffer(target, framebuffer, fn ? fn : orig_glBindFramebuffer);
+}
+
+void hooked_gl3BindFramebuffer(GLenum target, GLuint framebuffer) {
+    handle_glBindFramebuffer(target, framebuffer, orig_gl3BindFramebuffer);
+}
+
 void acquire_window_ref(ANativeWindow *window) {
-    if (window && s_nw_acquire) {
-        s_nw_acquire(window);
+    ensure_runtime_helpers();
+    if (window) {
+        if (auto fn = s_nw_acquire.load(std::memory_order_acquire)) {
+            fn(window);
+        }
     }
 }
 
 void release_window_ref(ANativeWindow *window) {
-    if (window && s_nw_release) {
-        s_nw_release(window);
+    ensure_runtime_helpers();
+    if (window) {
+        if (auto fn = s_nw_release.load(std::memory_order_acquire)) {
+            fn(window);
+        }
     }
 }
 
 int32_t handle_setBuffersGeometry(ANativeWindow *window, int32_t width, int32_t height, int32_t format, SetBuffersGeometryFn orig_fn) {
     ResolutionConfig cfg = ResolutionController::instance().get_config();
-    if (cfg.enabled && (cfg.mode == ResolutionMode::AUTO || cfg.mode == ResolutionMode::BUFFER)) {
+    if (cfg.enabled && (cfg.mode == ResolutionMode::AUTO || cfg.mode == ResolutionMode::BUFFER) &&
+        !is_hwui_render_thread()) {
         if (width <= 0 || height <= 0) {
             return orig_fn ? orig_fn(window, width, height, format) : 0;
         }
 
+        ensure_runtime_helpers();
+        auto set_scale_fn = s_surface_setScalingMode.load(std::memory_order_acquire);
+
         // if dimensions already match target, pass through without re-scaling
         if (ResolutionController::instance().is_target_dimension(width, height)) {
-            if (s_surface_setScalingMode) {
-                s_surface_setScalingMode(window, 1);
+            if (set_scale_fn) {
+                set_scale_fn(window, 1);
             }
             return orig_fn ? orig_fn(window, width, height, format) : 0;
         }
@@ -176,8 +273,8 @@ int32_t handle_setBuffersGeometry(ANativeWindow *window, int32_t width, int32_t 
              width, height, base_w, base_h, target_w, target_h, cfg.scale, static_cast<int>(cfg.mode));
         ResolutionController::instance().set_active_dimensions(target_w, target_h);
 
-        if (s_surface_setScalingMode) {
-            s_surface_setScalingMode(window, 1);
+        if (set_scale_fn) {
+            set_scale_fn(window, 1);
         }
 
         return orig_fn ? orig_fn(window, target_w, target_h, format) : 0;
@@ -236,137 +333,164 @@ ANativeWindow *handle_fromSurface(JNIEnv *env, jobject surface, ANativeWindowFro
     return win;
 }
 
-ANativeWindow *hooked_nw_ANativeWindow_fromSurface(JNIEnv *env, jobject surface) {
-    return handle_fromSurface(env, surface, orig_nw_fromSurface);
-}
-
 ANativeWindow *hooked_android_ANativeWindow_fromSurface(JNIEnv *env, jobject surface) {
     return handle_fromSurface(env, surface, orig_android_fromSurface);
 }
 
-EGLSurface hooked_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, EGLNativeWindowType win, const EGLint *attrib_list) {
-    if (win) {
+EGLSurface handle_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, EGLNativeWindowType win,
+                                         const EGLint *attrib_list, EglCreateWindowSurfaceFn vendor_fn) {
+    if (win && !is_hwui_render_thread()) {
         ResolutionController::instance().on_native_window_acquired(static_cast<ANativeWindow *>(win));
     }
+    if (vendor_fn) {
+        return vendor_fn(dpy, config, win, attrib_list);
+    }
     return orig_eglCreateWindowSurface ? orig_eglCreateWindowSurface(dpy, config, win, attrib_list) : EGL_NO_SURFACE;
+}
+
+EGLSurface hooked_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, EGLNativeWindowType win, const EGLint *attrib_list) {
+    auto fn = s_orig_eglCreateWindowSurface_gpa.load(std::memory_order_acquire);
+    return handle_eglCreateWindowSurface(dpy, config, win, attrib_list, fn ? fn : orig_eglCreateWindowSurface);
 }
 
 EGLSurface hooked_adreno_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, EGLNativeWindowType win, const EGLint *attrib_list) {
-    if (win) {
-        ResolutionController::instance().on_native_window_acquired(static_cast<ANativeWindow *>(win));
-    }
-    if (orig_adreno_eglCreateWindowSurface) {
-        return orig_adreno_eglCreateWindowSurface(dpy, config, win, attrib_list);
-    }
-    return orig_eglCreateWindowSurface ? orig_eglCreateWindowSurface(dpy, config, win, attrib_list) : EGL_NO_SURFACE;
+    return handle_eglCreateWindowSurface(dpy, config, win, attrib_list, orig_adreno_eglCreateWindowSurface);
 }
 
 EGLSurface hooked_mali_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, EGLNativeWindowType win, const EGLint *attrib_list) {
-    if (win) {
-        ResolutionController::instance().on_native_window_acquired(static_cast<ANativeWindow *>(win));
+    return handle_eglCreateWindowSurface(dpy, config, win, attrib_list, orig_mali_eglCreateWindowSurface);
+}
+
+EGLBoolean handle_eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attribute, EGLint *value, EglQuerySurfaceFn orig_fn) {
+    EGLBoolean ret = orig_fn ? orig_fn(dpy, surf, attribute, value) : EGL_FALSE;
+    if (ret && value && !t_bypass_query_filter) {
+        ResolutionController::instance().filter_surface_query(attribute, value);
     }
-    if (orig_mali_eglCreateWindowSurface) {
-        return orig_mali_eglCreateWindowSurface(dpy, config, win, attrib_list);
-    }
-    return orig_eglCreateWindowSurface ? orig_eglCreateWindowSurface(dpy, config, win, attrib_list) : EGL_NO_SURFACE;
+    return ret;
 }
 
 EGLBoolean hooked_eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attribute, EGLint *value) {
-    EGLBoolean ret = orig_eglQuerySurface ? orig_eglQuerySurface(dpy, surf, attribute, value) : EGL_FALSE;
-    if (ret && value) {
-        ResolutionController::instance().filter_surface_query(attribute, value);
-    }
-    return ret;
+    auto fn = s_orig_eglQuerySurface_gpa.load(std::memory_order_acquire);
+    return handle_eglQuerySurface(dpy, surf, attribute, value, fn ? fn : orig_eglQuerySurface);
 }
 
 EGLBoolean hooked_adreno_eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attribute, EGLint *value) {
-    EGLBoolean ret = orig_adreno_eglQuerySurface ? orig_adreno_eglQuerySurface(dpy, surf, attribute, value) : EGL_FALSE;
-    if (ret && value) {
-        ResolutionController::instance().filter_surface_query(attribute, value);
-    }
-    return ret;
+    return handle_eglQuerySurface(dpy, surf, attribute, value, orig_adreno_eglQuerySurface);
 }
 
 EGLBoolean hooked_mali_eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attribute, EGLint *value) {
-    EGLBoolean ret = orig_mali_eglQuerySurface ? orig_mali_eglQuerySurface(dpy, surf, attribute, value) : EGL_FALSE;
-    if (ret && value) {
-        ResolutionController::instance().filter_surface_query(attribute, value);
-    }
-    return ret;
+    return handle_eglQuerySurface(dpy, surf, attribute, value, orig_mali_eglQuerySurface);
 }
 
-VkResult hooked_vkCreateAndroidSurfaceKHR(VkInstance instance, const VkAndroidSurfaceCreateInfoKHR *pCreateInfo,
-                                          const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface) {
-    if (pCreateInfo && pCreateInfo->window) {
+VKAPI_ATTR VkResult VKAPI_CALL hooked_vkCreateAndroidSurfaceKHR(
+    VkInstance instance, const VkAndroidSurfaceCreateInfoKHR *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface) {
+    if (pCreateInfo && pCreateInfo->window && !is_hwui_render_thread()) {
         ResolutionController::instance().on_native_window_acquired(pCreateInfo->window);
     }
     return orig_vkCreateAndroidSurfaceKHR ? orig_vkCreateAndroidSurfaceKHR(instance, pCreateInfo, pAllocator, pSurface) : VK_SUCCESS;
 }
 
-void hooked_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+bool clamp_fbo0_rect(GLint &x, GLint &y, GLsizei &width, GLsizei &height, bool log_scale) {
     auto &ctrl = ResolutionController::instance();
-    if (ctrl.is_enabled() && ctrl.get_mode() == ResolutionMode::VIEWPORT) {
-        if (get_current_draw_fbo() == 0) {
-            int32_t active_w = ctrl.get_active_width();
-            int32_t active_h = ctrl.get_active_height();
-            int32_t orig_w = ctrl.get_orig_width();
-            int32_t orig_h = ctrl.get_orig_height();
+    if (!ctrl.is_enabled() || ctrl.get_mode() != ResolutionMode::VIEWPORT ||
+        is_hwui_render_thread() || get_current_draw_fbo() != 0)
+        return false;
 
-            if (active_w > 0 && active_h > 0 &&
-                (x + width > active_w || y + height > active_h)) {
-                float sx = static_cast<float>(active_w) / static_cast<float>(orig_w > 0 ? orig_w : (x + width));
-                float sy = static_cast<float>(active_h) / static_cast<float>(orig_h > 0 ? orig_h : (y + height));
-                GLint nx = static_cast<GLint>(x * sx);
-                GLint ny = static_cast<GLint>(y * sy);
-                GLsizei nw = static_cast<GLsizei>(width * sx);
-                GLsizei nh = static_cast<GLsizei>(height * sy);
+    int32_t active_w = ctrl.get_active_width();
+    int32_t active_h = ctrl.get_active_height();
+    int32_t orig_w = ctrl.get_orig_width();
+    int32_t orig_h = ctrl.get_orig_height();
 
-                static std::atomic<uint64_t> s_vp_count { 0 };
-                uint64_t c = s_vp_count.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (c <= 5 || c % 120 == 0) {
-                    LOGD("glViewport clamped FBO 0: (%d,%d %dx%d) -> (%d,%d %dx%d)",
-                         x, y, width, height, nx, ny, nw, nh);
-                }
-                if (orig_glViewport) {
-                    orig_glViewport(nx, ny, nw, nh);
-                }
-                return;
-            }
+    if (active_w <= 0 || active_h <= 0)
+        return false;
+
+    // mark FBO 0 draw even when app sized glViewport directly from spoofed eglQuerySurface
+    t_clamped_fbo0_this_frame = true;
+
+    if (x + width <= active_w && y + height <= active_h)
+        return false;
+
+    float sx = static_cast<float>(active_w) / static_cast<float>(orig_w > 0 ? orig_w : (x + width));
+    float sy = static_cast<float>(active_h) / static_cast<float>(orig_h > 0 ? orig_h : (y + height));
+    GLint nx = static_cast<GLint>(x * sx);
+    GLint ny = static_cast<GLint>(y * sy);
+    GLsizei nw = static_cast<GLsizei>(width * sx);
+    GLsizei nh = static_cast<GLsizei>(height * sy);
+
+    if (log_scale) {
+        static std::atomic<uint64_t> s_vp_count { 0 };
+        uint64_t c = s_vp_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 5 || c % 120 == 0) {
+            LOGD("glViewport clamped FBO 0: (%d,%d %dx%d) -> (%d,%d %dx%d)",
+                 x, y, width, height, nx, ny, nw, nh);
         }
     }
-    if (orig_glViewport) {
-        orig_glViewport(x, y, width, height);
+    x = nx;
+    y = ny;
+    width = nw;
+    height = nh;
+    return true;
+}
+
+void handle_glViewport(GLint x, GLint y, GLsizei width, GLsizei height, GlViewportFn orig_fn) {
+    clamp_fbo0_rect(x, y, width, height, true);
+    if (orig_fn) {
+        orig_fn(x, y, width, height);
     }
 }
 
+void handle_glScissor(GLint x, GLint y, GLsizei width, GLsizei height, GlScissorFn orig_fn) {
+    clamp_fbo0_rect(x, y, width, height, false);
+    if (orig_fn) {
+        orig_fn(x, y, width, height);
+    }
+}
+
+void hooked_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+    auto fn = s_orig_glViewport_gpa.load(std::memory_order_acquire);
+    handle_glViewport(x, y, width, height, fn ? fn : orig_glViewport);
+}
+
+void hooked_gl3Viewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+    handle_glViewport(x, y, width, height, orig_gl3Viewport);
+}
+
 void hooked_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
-    auto &ctrl = ResolutionController::instance();
-    if (ctrl.is_enabled() && ctrl.get_mode() == ResolutionMode::VIEWPORT) {
-        if (get_current_draw_fbo() == 0) {
-            int32_t active_w = ctrl.get_active_width();
-            int32_t active_h = ctrl.get_active_height();
-            int32_t orig_w = ctrl.get_orig_width();
-            int32_t orig_h = ctrl.get_orig_height();
+    auto fn = s_orig_glScissor_gpa.load(std::memory_order_acquire);
+    handle_glScissor(x, y, width, height, fn ? fn : orig_glScissor);
+}
 
-            if (active_w > 0 && active_h > 0 &&
-                (x + width > active_w || y + height > active_h)) {
-                float sx = static_cast<float>(active_w) / static_cast<float>(orig_w > 0 ? orig_w : (x + width));
-                float sy = static_cast<float>(active_h) / static_cast<float>(orig_h > 0 ? orig_h : (y + height));
-                GLint nx = static_cast<GLint>(x * sx);
-                GLint ny = static_cast<GLint>(y * sy);
-                GLsizei nw = static_cast<GLsizei>(width * sx);
-                GLsizei nh = static_cast<GLsizei>(height * sy);
+void hooked_gl3Scissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+    handle_glScissor(x, y, width, height, orig_gl3Scissor);
+}
 
-                if (orig_glScissor) {
-                    orig_glScissor(nx, ny, nw, nh);
-                }
-                return;
-            }
-        }
-    }
-    if (orig_glScissor) {
-        orig_glScissor(x, y, width, height);
-    }
+__eglMustCastToProperFunctionPointerType intercept_glBindFramebuffer(__eglMustCastToProperFunctionPointerType real_fn) {
+    return record_egl_interceptor("libGLESv2.so", "glBindFramebuffer", real_fn, hooked_glBindFramebuffer,
+                                  s_orig_glBindFramebuffer_gpa);
+}
+
+__eglMustCastToProperFunctionPointerType intercept_glViewport(__eglMustCastToProperFunctionPointerType real_fn) {
+    return record_egl_interceptor("libGLESv2.so", "glViewport", real_fn, hooked_glViewport, s_orig_glViewport_gpa);
+}
+
+__eglMustCastToProperFunctionPointerType intercept_glScissor(__eglMustCastToProperFunctionPointerType real_fn) {
+    return record_egl_interceptor("libGLESv2.so", "glScissor", real_fn, hooked_glScissor, s_orig_glScissor_gpa);
+}
+
+__eglMustCastToProperFunctionPointerType intercept_eglCreateWindowSurface(__eglMustCastToProperFunctionPointerType real_fn) {
+    return record_egl_interceptor("libEGL.so", "eglCreateWindowSurface", real_fn, hooked_eglCreateWindowSurface,
+                                  s_orig_eglCreateWindowSurface_gpa);
+}
+
+__eglMustCastToProperFunctionPointerType intercept_eglQuerySurface(__eglMustCastToProperFunctionPointerType real_fn) {
+    return record_egl_interceptor("libEGL.so", "eglQuerySurface", real_fn, hooked_eglQuerySurface,
+                                  s_orig_eglQuerySurface_gpa);
+}
+
+__eglMustCastToProperFunctionPointerType intercept_eglMakeCurrent(__eglMustCastToProperFunctionPointerType real_fn) {
+    return record_egl_interceptor("libEGL.so", "eglMakeCurrent", real_fn, hooked_eglMakeCurrent,
+                                  s_orig_eglMakeCurrent_gpa);
 }
 
 struct AndroidRect {
@@ -385,33 +509,17 @@ void *hooked_setDestinationFrame(void *this_ptr, const void *sc, const AndroidRe
     ResolutionConfig cfg = ResolutionController::instance().get_config();
 
     if (w > 0 && h > 0) {
-        int32_t scaled_w = ResolutionController::instance().get_active_width();
-        int32_t scaled_h = ResolutionController::instance().get_active_height();
-        if (!cfg.enabled || (scaled_w > 0 && (w > scaled_w || h > scaled_h))) {
-            ResolutionController::instance().record_max_dimensions(w, h);
+        int32_t dummy_w = 0;
+        int32_t dummy_h = 0;
+        if (!cfg.enabled || !ResolutionController::instance().resolve_expanded_dimensions(w, h, dummy_w, dummy_h)) {
+            int32_t scaled_w = ResolutionController::instance().get_active_width();
+            int32_t scaled_h = ResolutionController::instance().get_active_height();
+            if (!cfg.enabled || (scaled_w > 0 && (w > scaled_w || h > scaled_h))) {
+                ResolutionController::instance().record_max_dimensions(w, h);
+            }
         }
     }
 
-    if (cfg.enabled && (cfg.mode == ResolutionMode::AUTO || cfg.mode == ResolutionMode::BUFFER)) {
-        int32_t orig_w = ResolutionController::instance().get_orig_width();
-        int32_t orig_h = ResolutionController::instance().get_orig_height();
-        // only expand surfaces that match the downscaled render target so dialogs/PIP/IME stay untouched
-        if (orig_w > 0 && orig_h > 0 &&
-            ResolutionController::instance().is_target_dimension_approx(w, h, 2) &&
-            (w < orig_w || h < orig_h)) {
-            static std::atomic<uint64_t> s_log_count { 0 };
-            uint64_t c = s_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (c <= 5 || c % 60 == 0) {
-                LOGD("BLAST setDestinationFrame: intercepted [%d,%d - %d,%d] (%dx%d) -> expanded to [%d,%d - %d,%d] (%dx%d)",
-                     dst.left, dst.top, dst.right, dst.bottom, w, h,
-                     dst.left, dst.top, dst.left + orig_w, dst.top + orig_h, orig_w, orig_h);
-            }
-            AndroidRect expanded_dst { dst.left, dst.top, dst.left + orig_w, dst.top + orig_h };
-            if (orig_setDestinationFrame) {
-                return orig_setDestinationFrame(this_ptr, sc, expanded_dst);
-            }
-        }
-    }
     return orig_setDestinationFrame ? orig_setDestinationFrame(this_ptr, sc, dst) : this_ptr;
 }
 
@@ -419,26 +527,20 @@ using BbqCtorFn = void (*)(void *, const void *, bool);
 BbqCtorFn orig_bbq_ctor_c1 = nullptr;
 BbqCtorFn orig_bbq_ctor_c2 = nullptr;
 
-void hooked_bbq_ctor_c1(void *this_ptr, const void *name, bool updateDestinationFrame) {
-    auto &ctrl = ResolutionController::instance();
-    bool mutates_buffers = ctrl.is_enabled() && ctrl.get_mode() != ResolutionMode::VIEWPORT;
-    bool should_update = mutates_buffers ? true : updateDestinationFrame;
-    LOGD("BLASTBufferQueue C1 ctor: this=%p, updateDestinationFrame=%d -> %d",
-         this_ptr, updateDestinationFrame ? 1 : 0, should_update ? 1 : 0);
-    if (orig_bbq_ctor_c1) {
-        orig_bbq_ctor_c1(this_ptr, name, should_update);
+void handle_bbq_ctor(const char *variant, void *this_ptr, const void *name, bool updateDestinationFrame, BbqCtorFn orig_fn) {
+    LOGD("BLASTBufferQueue %s ctor: this=%p, updateDestinationFrame=%d",
+         variant, this_ptr, updateDestinationFrame ? 1 : 0);
+    if (orig_fn) {
+        orig_fn(this_ptr, name, updateDestinationFrame);
     }
 }
 
+void hooked_bbq_ctor_c1(void *this_ptr, const void *name, bool updateDestinationFrame) {
+    handle_bbq_ctor("C1", this_ptr, name, updateDestinationFrame, orig_bbq_ctor_c1);
+}
+
 void hooked_bbq_ctor_c2(void *this_ptr, const void *name, bool updateDestinationFrame) {
-    auto &ctrl = ResolutionController::instance();
-    bool mutates_buffers = ctrl.is_enabled() && ctrl.get_mode() != ResolutionMode::VIEWPORT;
-    bool should_update = mutates_buffers ? true : updateDestinationFrame;
-    LOGD("BLASTBufferQueue C2 ctor: this=%p, updateDestinationFrame=%d -> %d",
-         this_ptr, updateDestinationFrame ? 1 : 0, should_update ? 1 : 0);
-    if (orig_bbq_ctor_c2) {
-        orig_bbq_ctor_c2(this_ptr, name, should_update);
-    }
+    handle_bbq_ctor("C2", this_ptr, name, updateDestinationFrame, orig_bbq_ctor_c2);
 }
 
 using BbqUpdateFn = void (*)(void *, const void *, uint32_t, uint32_t, int32_t);
@@ -446,7 +548,13 @@ BbqUpdateFn orig_bbq_update = nullptr;
 
 void hooked_bbq_update(void *this_ptr, const void *sc, uint32_t width, uint32_t height, int32_t format) {
     if (width > 0 && height > 0) {
-        ResolutionController::instance().record_max_dimensions(static_cast<int32_t>(width), static_cast<int32_t>(height));
+        int32_t uw = static_cast<int32_t>(width);
+        int32_t uh = static_cast<int32_t>(height);
+        int32_t dummy_w = 0;
+        int32_t dummy_h = 0;
+        if (!ResolutionController::instance().resolve_expanded_dimensions(uw, uh, dummy_w, dummy_h)) {
+            ResolutionController::instance().record_max_dimensions(uw, uh);
+        }
     }
     LOGI("BLASTBufferQueue update: %ux%u (format=%d)", width, height, format);
     if (orig_bbq_update) {
@@ -492,34 +600,27 @@ static bool is_main_surface_dimension(int32_t queried, int32_t orig_dim, int32_t
     return queried >= (orig_dim / 2);
 }
 
-int32_t ResolutionController::get_scaled_width_locked(int32_t base_width) const {
+int32_t ResolutionController::compute_scaled_dim_locked(int32_t queried, int32_t orig_dim, int32_t scaled_dim, int32_t fixed_dim) const {
     if (!config_.enabled)
-        return base_width;
-    if (base_width > 0 && !is_main_surface_dimension(base_width, orig_w_, scaled_w_)) {
-        return base_width;
+        return queried;
+    if (queried > 0 && !is_main_surface_dimension(queried, orig_dim, scaled_dim)) {
+        return queried;
     }
-    if (config_.fixed_width > 0)
-        return config_.fixed_width;
-    int32_t base = (orig_w_ > 0) ? orig_w_ : base_width;
+    if (fixed_dim > 0)
+        return fixed_dim;
+    int32_t base = (orig_dim > 0) ? orig_dim : queried;
     if (base > 0 && config_.scale > 0.05f && config_.scale <= 1.0f) {
         return std::max(2, static_cast<int32_t>(base * config_.scale)) & ~1;
     }
     return base;
 }
 
+int32_t ResolutionController::get_scaled_width_locked(int32_t base_width) const {
+    return compute_scaled_dim_locked(base_width, orig_w_, scaled_w_, config_.fixed_width);
+}
+
 int32_t ResolutionController::get_scaled_height_locked(int32_t base_height) const {
-    if (!config_.enabled)
-        return base_height;
-    if (base_height > 0 && !is_main_surface_dimension(base_height, orig_h_, scaled_h_)) {
-        return base_height;
-    }
-    if (config_.fixed_height > 0)
-        return config_.fixed_height;
-    int32_t base = (orig_h_ > 0) ? orig_h_ : base_height;
-    if (base > 0 && config_.scale > 0.05f && config_.scale <= 1.0f) {
-        return std::max(2, static_cast<int32_t>(base * config_.scale)) & ~1;
-    }
-    return base;
+    return compute_scaled_dim_locked(base_height, orig_h_, scaled_h_, config_.fixed_height);
 }
 
 int32_t ResolutionController::get_scaled_width(int32_t base_width) const {
@@ -532,13 +633,51 @@ int32_t ResolutionController::get_scaled_height(int32_t base_height) const {
     return get_scaled_height_locked(base_height);
 }
 
+void ResolutionController::record_surface_pair_locked(int32_t w, int32_t h) {
+    if (w < 64 || h < 64)
+        return;
+    int32_t target_w = w;
+    int32_t target_h = h;
+    if (config_.fixed_width > 0 && config_.fixed_height > 0) {
+        target_w = config_.fixed_width;
+        target_h = config_.fixed_height;
+    } else if (config_.scale > 0.05f && config_.scale <= 1.0f) {
+        target_w = std::max(2, static_cast<int32_t>(w * config_.scale)) & ~1;
+        target_h = std::max(2, static_cast<int32_t>(h * config_.scale)) & ~1;
+    } else {
+        return;
+    }
+    if (target_w >= w && target_h >= h)
+        return;
+
+    for (auto &pair : surface_pairs_) {
+        if (pair.orig_w == w && pair.orig_h == h) {
+            pair.scaled_w = target_w;
+            pair.scaled_h = target_h;
+            return;
+        }
+    }
+    if (surface_pairs_.size() >= 8) {
+        surface_pairs_.erase(surface_pairs_.begin());
+    }
+    surface_pairs_.push_back({ w, h, target_w, target_h });
+}
+
 void ResolutionController::record_max_dimensions(int32_t w, int32_t h) {
     if (w <= 0 || h <= 0)
         return;
     std::lock_guard<std::mutex> lock(mutex_);
+    auto refresh_scaled_locked = [&]() {
+        if (config_.enabled && orig_w_ > 0 && orig_h_ > 0) {
+            scaled_w_ = get_scaled_width_locked(orig_w_);
+            scaled_h_ = get_scaled_height_locked(orig_h_);
+        }
+    };
     if (orig_w_ == 0 || orig_h_ == 0) {
         orig_w_ = w;
         orig_h_ = h;
+        record_surface_pair_locked(w, h);
+        refresh_scaled_locked();
         sync_atomics_locked();
         return;
     }
@@ -551,6 +690,9 @@ void ResolutionController::record_max_dimensions(int32_t w, int32_t h) {
         if (next_major >= (prev_major / 2)) {
             orig_w_ = w;
             orig_h_ = h;
+            surface_pairs_.clear();
+            record_surface_pair_locked(w, h);
+            refresh_scaled_locked();
             sync_atomics_locked();
         }
         return;
@@ -558,7 +700,12 @@ void ResolutionController::record_max_dimensions(int32_t w, int32_t h) {
     if (w >= orig_w_ && h >= orig_h_) {
         orig_w_ = w;
         orig_h_ = h;
+        refresh_scaled_locked();
         sync_atomics_locked();
+    }
+    // record inset/cutout surfaces (e.g. 1227x720 on a 1280x720 display) so setDestinationFrame expands them too
+    if (w >= (orig_w_ / 2) && h >= (orig_h_ / 2)) {
+        record_surface_pair_locked(w, h);
     }
 }
 
@@ -581,6 +728,24 @@ bool ResolutionController::is_target_dimension_approx(int32_t w, int32_t h, int3
     return std::abs(w - scaled_w_) <= tolerance && std::abs(h - scaled_h_) <= tolerance;
 }
 
+bool ResolutionController::resolve_expanded_dimensions(int32_t w, int32_t h, int32_t &out_orig_w, int32_t &out_orig_h) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (scaled_w_ > 0 && scaled_h_ > 0 && orig_w_ > 0 && orig_h_ > 0 &&
+        std::abs(w - scaled_w_) <= 2 && std::abs(h - scaled_h_) <= 2) {
+        out_orig_w = orig_w_;
+        out_orig_h = orig_h_;
+        return true;
+    }
+    for (const auto &pair : surface_pairs_) {
+        if (std::abs(w - pair.scaled_w) <= 2 && std::abs(h - pair.scaled_h) <= 2) {
+            out_orig_w = pair.orig_w;
+            out_orig_h = pair.orig_h;
+            return true;
+        }
+    }
+    return false;
+}
+
 void ResolutionController::filter_surface_query(int32_t attribute, int32_t *value) {
     if (!value)
         return;
@@ -601,6 +766,7 @@ void ResolutionController::filter_surface_query(int32_t attribute, int32_t *valu
 void ResolutionController::apply_buffer_geometry(ANativeWindow *window, int32_t w, int32_t h, int32_t format) {
     if (!window)
         return;
+    ensure_runtime_helpers();
     if (orig_nw_setBuffersGeometry) {
         int res = orig_nw_setBuffersGeometry(window, w, h, format);
         LOGI("ANativeWindow_setBuffersGeometry (nw) on %p: %dx%d (format=%d, res=%d)",
@@ -609,9 +775,13 @@ void ResolutionController::apply_buffer_geometry(ANativeWindow *window, int32_t 
         int res = orig_android_setBuffersGeometry(window, w, h, format);
         LOGI("ANativeWindow_setBuffersGeometry (android) on %p: %dx%d (format=%d, res=%d)",
              window, w, h, format, res);
+    } else if (auto fn = s_helper_setBuffersGeometry.load(std::memory_order_acquire)) {
+        int res = fn(window, w, h, format);
+        LOGI("ANativeWindow_setBuffersGeometry (fallback) on %p: %dx%d (format=%d, res=%d)",
+             window, w, h, format, res);
     }
-    if (s_surface_setScalingMode) {
-        int scale_res = s_surface_setScalingMode(window, 1);
+    if (auto set_scale_fn = s_surface_setScalingMode.load(std::memory_order_acquire)) {
+        int scale_res = set_scale_fn(window, 1);
         LOGI("Surface::setScalingMode(SCALE_TO_WINDOW) on %p: res=%d", window, scale_res);
     }
 }
@@ -620,9 +790,16 @@ void ResolutionController::on_native_window_acquired(ANativeWindow *window) {
     if (!window)
         return;
 
-    int32_t query_w = orig_nw_getWidth ? orig_nw_getWidth(window) : (orig_android_getWidth ? orig_android_getWidth(window) : 0);
-    int32_t query_h = orig_nw_getHeight ? orig_nw_getHeight(window) : (orig_android_getHeight ? orig_android_getHeight(window) : 0);
-    int32_t query_fmt = orig_nw_getFormat ? orig_nw_getFormat(window) : (orig_android_getFormat ? orig_android_getFormat(window) : 0);
+    ensure_runtime_helpers();
+    GetDimensionFn get_w = orig_nw_getWidth ? orig_nw_getWidth
+                         : (orig_android_getWidth ? orig_android_getWidth : s_helper_getWidth.load(std::memory_order_acquire));
+    GetDimensionFn get_h = orig_nw_getHeight ? orig_nw_getHeight
+                         : (orig_android_getHeight ? orig_android_getHeight : s_helper_getHeight.load(std::memory_order_acquire));
+    GetDimensionFn get_fmt = s_helper_getFormat.load(std::memory_order_acquire);
+
+    int32_t query_w = get_w ? get_w(window) : 0;
+    int32_t query_h = get_h ? get_h(window) : 0;
+    int32_t query_fmt = get_fmt ? get_fmt(window) : 0;
 
     bool should_apply = false;
     int32_t target_w = 0;
@@ -642,6 +819,7 @@ void ResolutionController::on_native_window_acquired(ANativeWindow *window) {
             orig_w_ = query_w;
             orig_h_ = query_h;
             format_ = query_fmt;
+            record_surface_pair_locked(query_w, query_h);
             LOGI("native window acquired: %p, base dimensions %dx%d, format=%d",
                  window, orig_w_, orig_h_, format_);
         }
@@ -678,13 +856,15 @@ void ResolutionController::reload_config_from_file() {
         return;
 
     ANativeWindow *win_to_update = nullptr;
-    int32_t target_w = 0;
-    int32_t target_h = 0;
+    int32_t win_target_w = 0;
+    int32_t win_target_h = 0;
     int32_t apply_fmt = 0;
 
     cJSON *res_obj = cJSON_GetObjectItem(root, "resolution");
     if (res_obj) {
         std::lock_guard<std::mutex> lock(mutex_);
+        ResolutionMode prev_mode = config_.mode;
+
         cJSON *en = cJSON_GetObjectItem(res_obj, "enabled");
         if (en) {
             config_.enabled = cJSON_IsTrue(en);
@@ -710,19 +890,34 @@ void ResolutionController::reload_config_from_file() {
         LOGI("live reloaded resolution config: enabled=%d, scale=%.2f, fixed=%dx%d, mode=%d",
              config_.enabled ? 1 : 0, config_.scale, config_.fixed_width, config_.fixed_height, static_cast<int>(config_.mode));
 
-        if (hooks_installed_ && config_.mode != ResolutionMode::VIEWPORT) {
+        if (hooks_installed_.load(std::memory_order_acquire) &&
+            (config_.mode != ResolutionMode::VIEWPORT || dex_loaded_ || prev_mode != ResolutionMode::VIEWPORT)) {
             res_dirty_.store(true, std::memory_order_release);
         }
 
         if (orig_w_ > 0 && orig_h_ > 0) {
-            target_w = get_scaled_width_locked(orig_w_);
-            target_h = get_scaled_height_locked(orig_h_);
+            // recompute cached scaled sizes for any tracked cutout/secondary surfaces
+            for (const auto &pair : surface_pairs_) {
+                record_surface_pair_locked(pair.orig_w, pair.orig_h);
+            }
+            int32_t target_w = get_scaled_width_locked(orig_w_);
+            int32_t target_h = get_scaled_height_locked(orig_h_);
             scaled_w_ = target_w;
             scaled_h_ = target_h;
             apply_fmt = format_;
-            if (active_window_ && config_.mode != ResolutionMode::VIEWPORT) {
-                acquire_window_ref(active_window_);
-                win_to_update = active_window_;
+            if (active_window_) {
+                if (config_.mode != ResolutionMode::VIEWPORT) {
+                    win_target_w = target_w;
+                    win_target_h = target_h;
+                    acquire_window_ref(active_window_);
+                    win_to_update = active_window_;
+                } else if (prev_mode != ResolutionMode::VIEWPORT) {
+                    // restore full swapchain size when switching live into viewport mode
+                    win_target_w = orig_w_;
+                    win_target_h = orig_h_;
+                    acquire_window_ref(active_window_);
+                    win_to_update = active_window_;
+                }
             }
         }
         sync_atomics_locked();
@@ -730,7 +925,7 @@ void ResolutionController::reload_config_from_file() {
     cJSON_Delete(root);
 
     if (win_to_update) {
-        apply_buffer_geometry(win_to_update, target_w, target_h, apply_fmt);
+        apply_buffer_geometry(win_to_update, win_target_w, win_target_h, apply_fmt);
         release_window_ref(win_to_update);
     }
 }
@@ -760,17 +955,22 @@ bool ResolutionController::load_dex_class_locked(JNIEnv *env) {
 void ResolutionController::apply_resolution_to_activity_locked(JNIEnv *env, jobject activity) {
     if (!env || !activity || !hook_class_ || !apply_resolution_mid_)
         return;
+    bool scale_surfaces = config_.enabled && config_.mode != ResolutionMode::VIEWPORT;
     env->CallStaticVoidMethod(hook_class_, apply_resolution_mid_, activity,
-                              static_cast<jboolean>(config_.enabled),
+                              static_cast<jboolean>(scale_surfaces),
                               static_cast<jfloat>(config_.scale),
                               static_cast<jint>(config_.fixed_width),
                               static_cast<jint>(config_.fixed_height));
     jni_utils::clear_if_exception(env, "ResolutionHook.applyResolutionScale");
     LOGI("applied Java SurfaceHolder resolution scale: enabled=%d, scale=%.2f, fixed=%dx%d",
-         config_.enabled ? 1 : 0, config_.scale, config_.fixed_width, config_.fixed_height);
+         scale_surfaces ? 1 : 0, config_.scale, config_.fixed_width, config_.fixed_height);
 }
 
 void ResolutionController::on_frame() {
+    // skip HWUI RenderThread so overlay swaps do not drive SurfaceHolder scaling early
+    if (is_hwui_render_thread()) {
+        return;
+    }
     if (consume_resolution_reload_flag()) {
         reload_config_from_file();
     }
@@ -779,7 +979,7 @@ void ResolutionController::on_frame() {
         if (!env)
             return;
         std::lock_guard<std::mutex> lock(mutex_);
-        if (config_.mode == ResolutionMode::VIEWPORT)
+        if (config_.mode == ResolutionMode::VIEWPORT && !dex_loaded_)
             return;
         if (load_dex_class_locked(env)) {
             jobject act = jni_utils::get_foreground_activity(env);
@@ -791,45 +991,234 @@ void ResolutionController::on_frame() {
     }
 }
 
-void ResolutionController::install_hooks() {
-    if (hooks_installed_)
+namespace {
+
+using GlIsEnabledFn = GLboolean (*)(GLenum);
+using GlEnableDisableFn = void (*)(GLenum);
+using GlGenIdsFn = void (*)(GLsizei, GLuint *);
+using GlBindRenderbufferFn = void (*)(GLenum, GLuint);
+using GlRenderbufferStorageFn = void (*)(GLenum, GLenum, GLsizei, GLsizei);
+using GlFramebufferRenderbufferFn = void (*)(GLenum, GLenum, GLenum, GLuint);
+using GlIsFramebufferFn = GLboolean (*)(GLuint);
+using GlBlitFramebufferFn = void (*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+using EglGetCurrentContextFn = EGLContext (*)();
+
+struct GlesBlitProcs {
+    EglGetCurrentContextFn eglGetCurrentContext = nullptr;
+    GlGetIntegervFn glGetIntegerv = nullptr;
+    GlIsEnabledFn glIsEnabled = nullptr;
+    GlEnableDisableFn glEnable = nullptr;
+    GlEnableDisableFn glDisable = nullptr;
+    GlGenIdsFn glGenFramebuffers = nullptr;
+    GlBindFramebufferFn glBindFramebuffer = nullptr;
+    GlIsFramebufferFn glIsFramebuffer = nullptr;
+    GlGenIdsFn glGenRenderbuffers = nullptr;
+    GlBindRenderbufferFn glBindRenderbuffer = nullptr;
+    GlRenderbufferStorageFn glRenderbufferStorage = nullptr;
+    GlFramebufferRenderbufferFn glFramebufferRenderbuffer = nullptr;
+    GlBlitFramebufferFn glBlitFramebuffer = nullptr;
+    bool valid = false;
+};
+
+GlesBlitProcs &get_gles_blit_procs() {
+    static GlesBlitProcs procs;
+    static std::atomic<bool> resolved { false };
+    static std::mutex resolve_mutex;
+    if (resolved.load(std::memory_order_acquire))
+        return procs;
+
+    std::lock_guard<std::mutex> lock(resolve_mutex);
+    if (resolved.load(std::memory_order_relaxed))
+        return procs;
+
+    using EglGetProcAddrFn = __eglMustCastToProperFunctionPointerType (*)(const char *);
+    void *egl = dlopen("libEGL.so", RTLD_NOW | RTLD_NOLOAD);
+    void *gles2 = dlopen("libGLESv2.so", RTLD_NOW | RTLD_NOLOAD);
+    void *gles3 = dlopen("libGLESv3.so", RTLD_NOW | RTLD_NOLOAD);
+
+    EglGetProcAddrFn gpa = egl ? reinterpret_cast<EglGetProcAddrFn>(dlsym(egl, "eglGetProcAddress")) : nullptr;
+    auto resolve_gl = [&](const char *name) -> void * {
+        void *fn = gles3 ? dlsym(gles3, name) : nullptr;
+        if (!fn && gles2)
+            fn = dlsym(gles2, name);
+        if (!fn && gpa)
+            fn = reinterpret_cast<void *>(gpa(name));
+        return fn;
+    };
+
+    if (egl && (gles2 || gles3 || gpa)) {
+        procs.eglGetCurrentContext = reinterpret_cast<EglGetCurrentContextFn>(dlsym(egl, "eglGetCurrentContext"));
+        procs.glGetIntegerv = reinterpret_cast<GlGetIntegervFn>(resolve_gl("glGetIntegerv"));
+        procs.glIsEnabled = reinterpret_cast<GlIsEnabledFn>(resolve_gl("glIsEnabled"));
+        procs.glEnable = reinterpret_cast<GlEnableDisableFn>(resolve_gl("glEnable"));
+        procs.glDisable = reinterpret_cast<GlEnableDisableFn>(resolve_gl("glDisable"));
+        procs.glGenFramebuffers = reinterpret_cast<GlGenIdsFn>(resolve_gl("glGenFramebuffers"));
+        procs.glBindFramebuffer = reinterpret_cast<GlBindFramebufferFn>(resolve_gl("glBindFramebuffer"));
+        procs.glIsFramebuffer = reinterpret_cast<GlIsFramebufferFn>(resolve_gl("glIsFramebuffer"));
+        procs.glGenRenderbuffers = reinterpret_cast<GlGenIdsFn>(resolve_gl("glGenRenderbuffers"));
+        procs.glBindRenderbuffer = reinterpret_cast<GlBindRenderbufferFn>(resolve_gl("glBindRenderbuffer"));
+        procs.glRenderbufferStorage = reinterpret_cast<GlRenderbufferStorageFn>(resolve_gl("glRenderbufferStorage"));
+        procs.glFramebufferRenderbuffer = reinterpret_cast<GlFramebufferRenderbufferFn>(resolve_gl("glFramebufferRenderbuffer"));
+        procs.glBlitFramebuffer = reinterpret_cast<GlBlitFramebufferFn>(resolve_gl("glBlitFramebuffer"));
+
+        procs.valid = procs.eglGetCurrentContext && procs.glGetIntegerv && procs.glIsEnabled &&
+                      procs.glEnable && procs.glDisable && procs.glGenFramebuffers &&
+                      (orig_glBindFramebuffer || procs.glBindFramebuffer) &&
+                      procs.glGenRenderbuffers && procs.glBindRenderbuffer &&
+                      procs.glRenderbufferStorage && procs.glFramebufferRenderbuffer &&
+                      procs.glBlitFramebuffer;
+        if (!procs.valid) {
+            LOGW("GLES3 blit procs incomplete: egl=%p gles2=%p gles3=%p gpa=%p ctx=%p getint=%p blit=%p fbo=%p rbo=%p",
+                 egl, gles2, gles3, reinterpret_cast<void *>(gpa),
+                 reinterpret_cast<void *>(procs.eglGetCurrentContext),
+                 reinterpret_cast<void *>(procs.glGetIntegerv),
+                 reinterpret_cast<void *>(procs.glBlitFramebuffer),
+                 reinterpret_cast<void *>(procs.glGenFramebuffers),
+                 reinterpret_cast<void *>(procs.glGenRenderbuffers));
+        }
+    } else {
+        LOGW("GLES3 blit libs unavailable: egl=%p gles2=%p gles3=%p gpa=%p",
+             egl, gles2, gles3, reinterpret_cast<void *>(gpa));
+    }
+    if (egl)
+        dlclose(egl);
+    if (gles2)
+        dlclose(gles2);
+    if (gles3)
+        dlclose(gles3);
+    resolved.store(true, std::memory_order_release);
+    return procs;
+}
+
+bool query_raw_egl_surface_size(EGLDisplay dpy, EGLSurface surf, int32_t &out_w, int32_t &out_h) {
+    // use public libEGL.so orig pointer so dpy/surf wrappers translate to driver handles,
+    // while bypassing nested query filtering when libEGL delegates to vendor ICD hooks
+    struct RawQueryScope {
+        bool prev = t_bypass_query_filter;
+        RawQueryScope() { t_bypass_query_filter = true; }
+        ~RawQueryScope() { t_bypass_query_filter = prev; }
+    } scope;
+
+    EglQuerySurfaceFn fn = s_orig_eglQuerySurface_gpa.load(std::memory_order_acquire);
+    if (!fn)
+        fn = orig_eglQuerySurface;
+    if (!fn)
+        return false;
+    EGLint w = 0;
+    EGLint h = 0;
+    if (!fn(dpy, surf, EGL_WIDTH, &w) || !fn(dpy, surf, EGL_HEIGHT, &h) || w <= 0 || h <= 0)
+        return false;
+    out_w = static_cast<int32_t>(w);
+    out_h = static_cast<int32_t>(h);
+    return true;
+}
+
+} // namespace
+
+void ResolutionController::on_pre_egl_swap(void *egl_display, void *egl_surface) {
+    t_clamped_fbo0_this_frame = false;
+
+    if (!enabled_.load(std::memory_order_acquire) ||
+        atomic_mode_.load(std::memory_order_acquire) != ResolutionMode::VIEWPORT ||
+        is_hwui_render_thread()) {
         return;
-    hooks_installed_ = true;
+    }
+
+    int32_t surf_w = 0;
+    int32_t surf_h = 0;
+    if (!query_raw_egl_surface_size(static_cast<EGLDisplay>(egl_display),
+                                      static_cast<EGLSurface>(egl_surface), surf_w, surf_h)) {
+        return;
+    }
+
+    int32_t src_w = get_scaled_width(surf_w);
+    int32_t src_h = get_scaled_height(surf_h);
+    if (src_w <= 0 || src_h <= 0 || src_w >= surf_w || src_h >= surf_h) {
+        return;
+    }
+
+    const GlesBlitProcs &procs = get_gles_blit_procs();
+    if (!procs.valid)
+        return;
+
+    EGLContext cur_ctx = procs.eglGetCurrentContext();
+    if (cur_ctx == EGL_NO_CONTEXT) {
+        return;
+    }
+
+    GlBindFramebufferFn bind_fb = orig_gl3BindFramebuffer ? orig_gl3BindFramebuffer
+                                : (orig_glBindFramebuffer ? orig_glBindFramebuffer : procs.glBindFramebuffer);
+
+    thread_local EGLContext t_blit_ctx = EGL_NO_CONTEXT;
+    thread_local GLuint t_blit_fbo = 0;
+    thread_local GLuint t_blit_rbo = 0;
+    thread_local int32_t t_blit_w = 0;
+    thread_local int32_t t_blit_h = 0;
+
+    GLint prev_read_fbo = 0;
+    GLint prev_draw_fbo = 0;
+    GLint prev_rbo = 0;
+    procs.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
+    procs.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
+    procs.glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rbo);
+
+    bool scissor_was_enabled = (procs.glIsEnabled(GL_SCISSOR_TEST) != GL_FALSE);
+    if (scissor_was_enabled) {
+        procs.glDisable(GL_SCISSOR_TEST);
+    }
+
+    bool fbo_alive = (t_blit_fbo != 0 && t_blit_ctx == cur_ctx &&
+                      (!procs.glIsFramebuffer || procs.glIsFramebuffer(t_blit_fbo) != GL_FALSE));
+    if (!fbo_alive) {
+        t_blit_fbo = 0;
+        t_blit_rbo = 0;
+        t_blit_w = 0;
+        t_blit_h = 0;
+        procs.glGenFramebuffers(1, &t_blit_fbo);
+        procs.glGenRenderbuffers(1, &t_blit_rbo);
+        t_blit_ctx = cur_ctx;
+    }
+
+    if (t_blit_w != src_w || t_blit_h != src_h) {
+        procs.glBindRenderbuffer(GL_RENDERBUFFER, t_blit_rbo);
+        procs.glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, src_w, src_h);
+        bind_fb(GL_DRAW_FRAMEBUFFER, t_blit_fbo);
+        procs.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, t_blit_rbo);
+        procs.glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prev_rbo));
+        t_blit_w = src_w;
+        t_blit_h = src_h;
+    }
+
+    // copy clamped bottom-left FBO 0 region into scratch FBO, then upscale fullscreen onto FBO 0
+    static std::atomic<uint64_t> s_blit_count { 0 };
+    uint64_t bc = s_blit_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (bc <= 3) {
+        LOGI("VIEWPORT pre-swap FBO 0 upscale: %dx%d -> %dx%d", src_w, src_h, surf_w, surf_h);
+    }
+    bind_fb(GL_READ_FRAMEBUFFER, 0);
+    bind_fb(GL_DRAW_FRAMEBUFFER, t_blit_fbo);
+    procs.glBlitFramebuffer(0, 0, src_w, src_h, 0, 0, src_w, src_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+    bind_fb(GL_READ_FRAMEBUFFER, t_blit_fbo);
+    bind_fb(GL_DRAW_FRAMEBUFFER, 0);
+    procs.glBlitFramebuffer(0, 0, src_w, src_h, 0, 0, surf_w, surf_h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+    bind_fb(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_read_fbo));
+    bind_fb(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prev_draw_fbo));
+    if (scissor_was_enabled) {
+        procs.glEnable(GL_SCISSOR_TEST);
+    }
+}
+
+void ResolutionController::install_hooks() {
+    if (hooks_installed_.exchange(true, std::memory_order_acq_rel))
+        return;
 
     auto &reg = HookRegistry::instance();
     reg.init_shadowhook();
     LOGI("installing extended resolution control hooks");
 
-    // resolve helper symbols from already-loaded platform libraries without force-loading unused ones
-    void *nw_handle = dlopen("libnativewindow.so", RTLD_NOW | RTLD_NOLOAD);
-    if (!nw_handle)
-        nw_handle = dlopen("/system/lib64/libnativewindow.so", RTLD_NOW | RTLD_NOLOAD);
-    if (nw_handle) {
-        s_nw_acquire = reinterpret_cast<WindowRefFn>(dlsym(nw_handle, "ANativeWindow_acquire"));
-        s_nw_release = reinterpret_cast<WindowRefFn>(dlsym(nw_handle, "ANativeWindow_release"));
-        orig_nw_getWidth = reinterpret_cast<GetDimensionFn>(dlsym(nw_handle, "ANativeWindow_getWidth"));
-        orig_nw_getHeight = reinterpret_cast<GetDimensionFn>(dlsym(nw_handle, "ANativeWindow_getHeight"));
-        orig_nw_getFormat = reinterpret_cast<GetDimensionFn>(dlsym(nw_handle, "ANativeWindow_getFormat"));
-        orig_nw_setBuffersGeometry = reinterpret_cast<SetBuffersGeometryFn>(dlsym(nw_handle, "ANativeWindow_setBuffersGeometry"));
-        orig_nw_fromSurface = reinterpret_cast<ANativeWindowFromSurfaceFn>(dlsym(nw_handle, "ANativeWindow_fromSurface"));
-        dlclose(nw_handle);
-    }
-
-    void *android_handle = dlopen("libandroid.so", RTLD_NOW | RTLD_NOLOAD);
-    if (!android_handle)
-        android_handle = dlopen("/system/lib64/libandroid.so", RTLD_NOW | RTLD_NOLOAD);
-    if (android_handle) {
-        if (!s_nw_acquire)
-            s_nw_acquire = reinterpret_cast<WindowRefFn>(dlsym(android_handle, "ANativeWindow_acquire"));
-        if (!s_nw_release)
-            s_nw_release = reinterpret_cast<WindowRefFn>(dlsym(android_handle, "ANativeWindow_release"));
-        orig_android_getWidth = reinterpret_cast<GetDimensionFn>(dlsym(android_handle, "ANativeWindow_getWidth"));
-        orig_android_getHeight = reinterpret_cast<GetDimensionFn>(dlsym(android_handle, "ANativeWindow_getHeight"));
-        orig_android_getFormat = reinterpret_cast<GetDimensionFn>(dlsym(android_handle, "ANativeWindow_getFormat"));
-        orig_android_setBuffersGeometry = reinterpret_cast<SetBuffersGeometryFn>(dlsym(android_handle, "ANativeWindow_setBuffersGeometry"));
-        orig_android_fromSurface = reinterpret_cast<ANativeWindowFromSurfaceFn>(dlsym(android_handle, "ANativeWindow_fromSurface"));
-        dlclose(android_handle);
-    }
+    ensure_runtime_helpers();
 
     void *gles_handle = dlopen("libGLESv2.so", RTLD_NOW | RTLD_NOLOAD);
     if (gles_handle) {
@@ -840,17 +1229,8 @@ void ResolutionController::install_hooks() {
         dlclose(gles_handle);
     }
 
-    void *gui_handle = dlopen("libgui.so", RTLD_NOW | RTLD_NOLOAD);
-    if (!gui_handle)
-        gui_handle = dlopen("/system/lib64/libgui.so", RTLD_NOW | RTLD_NOLOAD);
-    if (gui_handle) {
-        s_surface_setScalingMode = reinterpret_cast<SurfaceSetScalingModeFn>(
-            dlsym(gui_handle, "_ZN7android7Surface14setScalingModeEi"));
-        dlclose(gui_handle);
-        LOGI("resolved Surface::setScalingMode: %p", s_surface_setScalingMode);
-    }
-
     int api_level = android_get_device_api_level();
+    s_api_level.store(api_level, std::memory_order_release);
     if (api_level >= 31) {
         LOGI("installing BLAST libgui hooks for Android API %d", api_level);
         reg.hook_symbol("libgui.so",
@@ -876,7 +1256,7 @@ void ResolutionController::install_hooks() {
         LOGI("skipping BLAST libgui hooks on Android API %d (< 31)", api_level);
     }
 
-    // hook nativewindow in libnativewindow.so
+    // hook nativewindow in libnativewindow.so (ANativeWindow_fromSurface lives in libandroid.so)
     reg.hook_symbol("libnativewindow.so", "ANativeWindow_setBuffersGeometry",
                     reinterpret_cast<void *>(hooked_nw_ANativeWindow_setBuffersGeometry),
                     reinterpret_cast<void **>(&orig_nw_setBuffersGeometry));
@@ -888,10 +1268,6 @@ void ResolutionController::install_hooks() {
     reg.hook_symbol("libnativewindow.so", "ANativeWindow_getHeight",
                     reinterpret_cast<void *>(hooked_nw_ANativeWindow_getHeight),
                     reinterpret_cast<void **>(&orig_nw_getHeight));
-
-    reg.hook_symbol("libnativewindow.so", "ANativeWindow_fromSurface",
-                    reinterpret_cast<void *>(hooked_nw_ANativeWindow_fromSurface),
-                    reinterpret_cast<void **>(&orig_nw_fromSurface));
 
     // hook nativewindow in libandroid.so
     reg.hook_symbol("libandroid.so", "ANativeWindow_setBuffersGeometry",
@@ -910,7 +1286,7 @@ void ResolutionController::install_hooks() {
                     reinterpret_cast<void *>(hooked_android_ANativeWindow_fromSurface),
                     reinterpret_cast<void **>(&orig_android_fromSurface));
 
-    // hook GLES viewport, scissor, and framebuffer binding
+    // hook GLES viewport, scissor, and framebuffer binding across ES 2 and ES 3
     reg.hook_symbol("libGLESv2.so", "glBindFramebuffer",
                     reinterpret_cast<void *>(hooked_glBindFramebuffer),
                     reinterpret_cast<void **>(&orig_glBindFramebuffer));
@@ -922,6 +1298,18 @@ void ResolutionController::install_hooks() {
     reg.hook_symbol("libGLESv2.so", "glScissor",
                     reinterpret_cast<void *>(hooked_glScissor),
                     reinterpret_cast<void **>(&orig_glScissor));
+
+    reg.hook_symbol("libGLESv3.so", "glBindFramebuffer",
+                    reinterpret_cast<void *>(hooked_gl3BindFramebuffer),
+                    reinterpret_cast<void **>(&orig_gl3BindFramebuffer));
+
+    reg.hook_symbol("libGLESv3.so", "glViewport",
+                    reinterpret_cast<void *>(hooked_gl3Viewport),
+                    reinterpret_cast<void **>(&orig_gl3Viewport));
+
+    reg.hook_symbol("libGLESv3.so", "glScissor",
+                    reinterpret_cast<void *>(hooked_gl3Scissor),
+                    reinterpret_cast<void **>(&orig_gl3Scissor));
 
     // hook EGL surface creation and query
     reg.hook_symbol("libEGL.so", "eglCreateWindowSurface",
@@ -954,15 +1342,28 @@ void ResolutionController::install_hooks() {
     reg.hook_symbol("libvulkan.so", "vkCreateAndroidSurfaceKHR",
                     reinterpret_cast<void *>(hooked_vkCreateAndroidSurfaceKHR),
                     reinterpret_cast<void **>(&orig_vkCreateAndroidSurfaceKHR));
+
+    reg.register_egl_proc_interceptor("glBindFramebuffer", intercept_glBindFramebuffer);
+    reg.register_egl_proc_interceptor("glViewport", intercept_glViewport);
+    reg.register_egl_proc_interceptor("glScissor", intercept_glScissor);
+    reg.register_egl_proc_interceptor("eglCreateWindowSurface", intercept_eglCreateWindowSurface);
+    reg.register_egl_proc_interceptor("eglQuerySurface", intercept_eglQuerySurface);
+    reg.register_egl_proc_interceptor("eglMakeCurrent", intercept_eglMakeCurrent);
 }
 
 void ResolutionController::post_specialize() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!config_.enabled) {
+    bool enabled = false;
+    ResolutionMode mode = ResolutionMode::AUTO;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        enabled = config_.enabled;
+        mode = config_.mode;
+    }
+    if (!enabled) {
         return;
     }
     install_hooks();
-    if (config_.mode != ResolutionMode::VIEWPORT) {
+    if (mode != ResolutionMode::VIEWPORT) {
         res_dirty_.store(true, std::memory_order_release);
     }
 }

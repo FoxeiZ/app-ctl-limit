@@ -90,6 +90,7 @@ if [ "$ARCH" = "x86" ] || [ "$ARCH" = "x64" ]; then
   fi
 else
   if [ "$HAS32BIT" = true ] && has_file_in_zip "lib/armeabi-v7a/lib$SONAME.so"; then
+    ui_print "- Extracting arm32 libraries"
     extract "$ZIPFILE" "lib/armeabi-v7a/lib$SONAME.so" "$MODPATH/zygisk" true
     mv "$MODPATH/zygisk/lib$SONAME.so" "$MODPATH/zygisk/armeabi-v7a.so"
   fi
@@ -103,29 +104,21 @@ fi
 
 ui_print "- Extracting zctl CLI binary"
 mkdir -p "$MODPATH/system/bin"
-extract "$ZIPFILE" "bin/arm64-v8a/zctl" "$MODPATH/system/bin" true
+if [ "$ARCH" = "arm" ]; then
+  extract "$ZIPFILE" "bin/armeabi-v7a/zctl" "$MODPATH/system/bin" true
+else
+  extract "$ZIPFILE" "bin/arm64-v8a/zctl" "$MODPATH/system/bin" true
+fi
 
 ui_print "- Extracting ShadowHook helper library"
-mkdir -p "$MODPATH/system/lib64"
+mkdir -p "$MODPATH/helper/lib64"
 if has_file_in_zip "lib/arm64-v8a/libshadowhook_nothing.so"; then
-  extract "$ZIPFILE" "lib/arm64-v8a/libshadowhook_nothing.so" "$MODPATH/system/lib64" true
+  extract "$ZIPFILE" "lib/arm64-v8a/libshadowhook_nothing.so" "$MODPATH/helper/lib64" true
 fi
 if [ "$HAS32BIT" = true ]; then
-  mkdir -p "$MODPATH/system/lib"
+  mkdir -p "$MODPATH/helper/lib"
   if has_file_in_zip "lib/armeabi-v7a/libshadowhook_nothing.so"; then
-    extract "$ZIPFILE" "lib/armeabi-v7a/libshadowhook_nothing.so" "$MODPATH/system/lib" true
-  fi
-fi
-
-ui_print "- Configuring public libraries for ShadowHook"
-mkdir -p "$MODPATH/system/etc"
-if [ -f "/system/etc/public.libraries.txt" ]; then
-  cp /system/etc/public.libraries.txt "$MODPATH/system/etc/public.libraries.txt"
-  if ! grep -q "libshadowhook_nothing.so" "$MODPATH/system/etc/public.libraries.txt"; then
-    if [ -s "$MODPATH/system/etc/public.libraries.txt" ] && [ -n "$(tail -c 1 "$MODPATH/system/etc/public.libraries.txt")" ]; then
-      printf '\n' >> "$MODPATH/system/etc/public.libraries.txt"
-    fi
-    printf '%s\n' "libshadowhook_nothing.so nopreload" >> "$MODPATH/system/etc/public.libraries.txt"
+    extract "$ZIPFILE" "lib/armeabi-v7a/libshadowhook_nothing.so" "$MODPATH/helper/lib" true
   fi
 fi
 

@@ -1,8 +1,10 @@
 #include "app/template_formatter.hpp"
 #include "cli/command.hpp"
+#include "companion/helper_staging.hpp"
 #include "config.hpp"
 #include "types.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -175,6 +177,8 @@ void test_template_formatter() {
               "59.8 FPS (16.7 ms) / 60");
     EXPECT_EQ(TemplateFormatter::format("", m), " ");
     EXPECT_EQ(TemplateFormatter::format("%fps%-%fps%", m), "59.8-59.8");
+    EXPECT_EQ(TemplateFormatter::format("%%fps% %unknown% 100%", m), "%59.8 %unknown% 100%");
+    EXPECT_EQ(TemplateFormatter::format("%fps%%frame_time%%target_fps%", m), "59.816.760");
 }
 
 void test_cli_command_parser() {
@@ -265,6 +269,113 @@ void test_ipc_wire_contracts() {
     EXPECT_EQ(sizeof(IpcCheckAppReq), 136U);
 }
 
+std::string read_text_file(const std::filesystem::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void write_text_file(const std::filesystem::path &path, const std::string &content) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+void test_temp_root_helper_staging() {
+    EXPECT_EQ(base_package_name("com.example.game:remote"), "com.example.game");
+    EXPECT_EQ(base_package_name("com.example.game"), "com.example.game");
+    EXPECT_EQ(base_package_name(""), "");
+    EXPECT_EQ(base_package_name(nullptr), "");
+
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "zygisk_throttler_staging_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+
+    const fs::path modules_dir = root / "modules";
+    const fs::path other_helper = modules_dir / "aaa_other_mod" / "system" / "lib64" / "libshadowhook_nothing.so";
+    const fs::path other_helper32 = modules_dir / "aaa_other_mod" / "system" / "lib" / "libshadowhook_nothing.so";
+    const fs::path throttler_mod = modules_dir / "zygisk_throttler";
+    const fs::path throttler_helper = throttler_mod / "helper" / "lib64" / "libshadowhook_nothing.so";
+
+    write_text_file(other_helper, "other-64");
+    write_text_file(other_helper32, "other-32");
+    write_text_file(throttler_helper, "v1-payload");
+
+    char found[512];
+    EXPECT_TRUE(find_shadowhook_helper(modules_dir.string().c_str(), true, found, sizeof(found)));
+    EXPECT_TRUE(fs::path(found) == throttler_helper);
+
+    // skip disabled or pending-removal modules
+    write_text_file(throttler_mod / "disable", "");
+    EXPECT_TRUE(find_shadowhook_helper(modules_dir.string().c_str(), true, found, sizeof(found)));
+    EXPECT_TRUE(fs::path(found) == other_helper);
+    fs::remove(throttler_mod / "disable", ec);
+
+    write_text_file(throttler_mod / "remove", "");
+    EXPECT_TRUE(find_shadowhook_helper(modules_dir.string().c_str(), true, found, sizeof(found)));
+    EXPECT_TRUE(fs::path(found) == other_helper);
+    fs::remove(throttler_mod / "remove", ec);
+
+    write_text_file(modules_dir / "aaa_other_mod" / "disable", "");
+    EXPECT_TRUE(find_shadowhook_helper(modules_dir.string().c_str(), true, found, sizeof(found)));
+    EXPECT_TRUE(fs::path(found) == throttler_helper);
+
+    // stage into missing code_cache dir
+    const fs::path user_root = root / "user";
+    const fs::path legacy_root = root / "data";
+    const fs::path pkg_dir = user_root / "0" / "com.example.game";
+    const fs::path staged_dst = pkg_dir / "code_cache" / "libshadowhook_nothing.so";
+    fs::create_directories(pkg_dir, ec);
+
+    EXPECT_TRUE(ensure_shadowhook_helper_with_roots(modules_dir.string().c_str(),
+                                                    user_root.string().c_str(),
+                                                    legacy_root.string().c_str(),
+                                                    "com.example.game:render",
+                                                    10123,
+                                                    true));
+    EXPECT_TRUE(fs::exists(staged_dst));
+    EXPECT_EQ(read_text_file(staged_dst), "v1-payload");
+    EXPECT_TRUE(!helper_needs_refresh(throttler_helper.string().c_str(), staged_dst.string().c_str()));
+
+    // upgrade with size change refreshes stale copy
+    write_text_file(throttler_helper, "v2-updated-payload");
+    EXPECT_TRUE(helper_needs_refresh(throttler_helper.string().c_str(), staged_dst.string().c_str()));
+    EXPECT_TRUE(ensure_shadowhook_helper_with_roots(modules_dir.string().c_str(),
+                                                    user_root.string().c_str(),
+                                                    legacy_root.string().c_str(),
+                                                    "com.example.game",
+                                                    10123,
+                                                    true));
+    EXPECT_EQ(read_text_file(staged_dst), "v2-updated-payload");
+
+    // same-size upgrade with newer timestamp still refreshes
+    write_text_file(throttler_helper, "v3-updated-payload");
+    const auto bumped_time = fs::last_write_time(throttler_helper) + std::chrono::seconds(5);
+    fs::last_write_time(throttler_helper, bumped_time);
+    EXPECT_TRUE(helper_needs_refresh(throttler_helper.string().c_str(), staged_dst.string().c_str()));
+    EXPECT_TRUE(ensure_shadowhook_helper_with_roots(modules_dir.string().c_str(),
+                                                    user_root.string().c_str(),
+                                                    legacy_root.string().c_str(),
+                                                    "com.example.game",
+                                                    10123,
+                                                    true));
+    EXPECT_EQ(read_text_file(staged_dst), "v3-updated-payload");
+
+    // lookup prefers user path over legacy path
+    const fs::path legacy_dst = legacy_root / "com.example.game" / "code_cache" / "libshadowhook_nothing.so";
+    write_text_file(legacy_dst, "legacy-copy");
+    EXPECT_EQ(select_shadowhook_helper_path(staged_dst.string().c_str(),
+                                            legacy_dst.string().c_str()),
+              staged_dst.string());
+    fs::remove(staged_dst, ec);
+    EXPECT_EQ(select_shadowhook_helper_path(staged_dst.string().c_str(),
+                                            legacy_dst.string().c_str()),
+              legacy_dst.string());
+
+    fs::remove_all(root, ec);
+}
+
 } // namespace
 
 int main() {
@@ -274,6 +385,7 @@ int main() {
     test_template_formatter();
     test_cli_command_parser();
     test_ipc_wire_contracts();
+    test_temp_root_helper_staging();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test check(s) failed\n";

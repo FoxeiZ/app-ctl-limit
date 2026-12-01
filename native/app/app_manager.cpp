@@ -160,7 +160,7 @@ void AppManager::on_post_specialize() {
     int pid = getpid();
     LOGI("running post_specialize for pid %d (%s)", pid, active_config_.package_name.c_str());
 
-    // lets the hook registry find a helper staged for temporary-root setups
+    // lets the hook registry find the helper staged in code_cache
     HookRegistry::instance().set_package(active_config_.package_name);
 
     for (IAppSubsystem *sub : subsystems_) {

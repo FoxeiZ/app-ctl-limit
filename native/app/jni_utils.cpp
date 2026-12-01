@@ -1,4 +1,5 @@
 #include "jni_utils.hpp"
+#include "../config.hpp"
 
 #include <android/log.h>
 #include <atomic>
@@ -286,14 +287,15 @@ jobject get_foreground_activity(JNIEnv *env) {
 }
 
 cJSON *read_app_cache_json(const std::string &package_name) {
-    if (package_name.empty())
+    const std::string base_pkg = base_package_name(package_name.c_str());
+    if (base_pkg.empty())
         return nullptr;
 
     uint32_t user_id = static_cast<uint32_t>(getuid()) / 100000U;
-    std::string cache_path = "/data/user/" + std::to_string(user_id) + "/" + package_name + "/cache/throttler_overlay.json";
+    std::string cache_path = "/data/user/" + std::to_string(user_id) + "/" + base_pkg + "/cache/throttler_overlay.json";
     std::ifstream ifs(cache_path);
     if (!ifs.is_open()) {
-        cache_path = "/data/data/" + package_name + "/cache/throttler_overlay.json";
+        cache_path = "/data/data/" + base_pkg + "/cache/throttler_overlay.json";
         ifs.open(cache_path);
     }
     if (!ifs.is_open())

@@ -2,8 +2,10 @@
 #include "../companion/cgroup_subsystem.hpp"
 #include "../companion/cpuset_subsystem.hpp"
 #include "../config.hpp"
+#include "../sys_utils.hpp"
 #include "../thirdparty/cJSON/cJSON.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -100,10 +102,7 @@ void apply_threads_affinity(int pid, const cpu_set_t *set) {
 
 void reset_threads_affinity(int pid) {
     cpu_set_t all_cpus;
-    CPU_ZERO(&all_cpus);
-    for (int i = 0; i < 64; ++i) {
-        CPU_SET(i, &all_cpus);
-    }
+    sys_utils::fill_cpu_set(~0ULL, all_cpus);
     apply_threads_affinity(pid, &all_cpus);
 }
 
@@ -124,14 +123,17 @@ static int read_process_uid(int pid) {
     return -1;
 }
 
+static std::atomic<uint64_t> s_cache_tmp_seq { 0 };
+
 static void write_cache_file_to_dir(const std::string &cache_dir, const char *json_txt) {
     struct stat st;
     if (stat(cache_dir.c_str(), &st) != 0) {
         return;
     }
 
+    const uint64_t seq = s_cache_tmp_seq.fetch_add(1, std::memory_order_relaxed);
     std::string file_path = cache_dir + "/throttler_overlay.json";
-    std::string tmp_path = file_path + ".tmp." + std::to_string(getpid());
+    std::string tmp_path = file_path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(seq);
 
     FILE *fp = fopen(tmp_path.c_str(), "w");
     if (!fp) {
@@ -207,13 +209,16 @@ void sync_overlay_cache_file(const std::string &pkg, const OverlayConfig &overla
         user_ids.insert(0);
     }
 
-    for (uint32_t user_id : user_ids) {
-        std::string user_cache = "/data/user/" + std::to_string(user_id) + "/" + pkg + "/cache";
-        struct stat st;
-        if (stat(user_cache.c_str(), &st) == 0) {
-            write_cache_file_to_dir(user_cache, json_txt);
-        } else if (user_id == 0) {
-            write_cache_file_to_dir("/data/data/" + pkg + "/cache", json_txt);
+    const std::string base_pkg = base_package_name(pkg.c_str());
+    if (!base_pkg.empty()) {
+        for (uint32_t user_id : user_ids) {
+            std::string user_cache = "/data/user/" + std::to_string(user_id) + "/" + base_pkg + "/cache";
+            struct stat st;
+            if (stat(user_cache.c_str(), &st) == 0) {
+                write_cache_file_to_dir(user_cache, json_txt);
+            } else if (user_id == 0) {
+                write_cache_file_to_dir("/data/data/" + base_pkg + "/cache", json_txt);
+            }
         }
     }
 
@@ -250,14 +255,15 @@ void apply_live_updates(const std::string &pkg, const AppConfig &cfg) {
             if (cpuset.apply_to_process(pid, cfg)) {
                 std::cout << "live updated cpuset affinity for PID " << pid << " (" << pkg << ")\n";
             }
-            cpu_set_t cs;
-            CPU_ZERO(&cs);
-            for (int i = 0; i < 64; ++i) {
-                if (cfg.affinity.mask & (1ULL << i)) {
-                    CPU_SET(i, &cs);
-                }
+            uint64_t mask = cfg.affinity.mask;
+            if (mask == 0 && cfg.affinity.cores_str[0] != '\0') {
+                mask = parse_cores_mask(cfg.affinity.cores_str);
             }
-            apply_threads_affinity(pid, &cs);
+            if (mask != 0) {
+                cpu_set_t cs;
+                sys_utils::fill_cpu_set(mask, cs);
+                apply_threads_affinity(pid, &cs);
+            }
         } else {
             if (cpuset.unthrottle_process(pid, pkg)) {
                 std::cout << "live unthrottled cpuset affinity for PID " << pid << " (" << pkg << ")\n";
