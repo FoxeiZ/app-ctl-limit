@@ -140,7 +140,7 @@ jobs:
         run: uv run python build.py probe
 
       - name: Upload release module zip artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zygisk-throttler-release-zip
           path: release/*.zip
