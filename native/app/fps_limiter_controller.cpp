@@ -79,6 +79,7 @@ bool FpsLimiterController::init(const AppConfig &config) {
     std::lock_guard<std::mutex> lock(mutex_);
     enabled_.store(config.fps_limit.enabled, std::memory_order_release);
     target_fps_.store(config.fps_limit.target_fps, std::memory_order_release);
+    live_signal_needed_ = config.fps_limit.enabled || config.overlay.enabled || config.resolution.enabled;
 
     if (config.fps_limit.target_fps > 0) {
         frame_interval_ns_ = 1000000000ULL / config.fps_limit.target_fps;
@@ -102,6 +103,9 @@ bool FpsLimiterController::init(const AppConfig &config) {
 }
 
 void FpsLimiterController::post_specialize() {
+    if (!live_signal_needed_)
+        return;
+
     // request minimum timer slack for microsecond sleep accuracy
     prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
 

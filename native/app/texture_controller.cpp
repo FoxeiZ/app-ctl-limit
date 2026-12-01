@@ -1,4 +1,5 @@
 #include "texture_controller.hpp"
+#include "gpu_spoof_controller.hpp"
 #include "hook_registry.hpp"
 #include "texture_math.hpp"
 
@@ -8,9 +9,10 @@
 #include <algorithm>
 #include <android/log.h>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
-#include <vector>
+#include <pthread.h>
 
 #define TAG "ZygiskThrottlerTexture"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
@@ -41,10 +43,54 @@ using texture_math::downsample_and_convert_rgba4444;
 using texture_math::downsample_pixels;
 using texture_math::resolve_16bit_internalformat;
 
+struct ThreadScratch {
+    uint8_t *data = nullptr;
+    size_t capacity = 0;
+};
+
+pthread_key_t s_scratch_key;
+pthread_once_t s_scratch_key_once = PTHREAD_ONCE_INIT;
+
+void destroy_thread_scratch(void *ptr) {
+    auto *buf = static_cast<ThreadScratch *>(ptr);
+    if (buf) {
+        std::free(buf->data);
+        std::free(buf);
+    }
+}
+
+void init_scratch_key() {
+    pthread_key_create(&s_scratch_key, destroy_thread_scratch);
+}
+
+// per-thread reusable scratch buffer without non-trivial thread_local destructors (avoids __cxa_thread_atexit)
+uint8_t *acquire_thread_scratch(size_t bytes) {
+    if (bytes == 0)
+        return nullptr;
+    pthread_once(&s_scratch_key_once, init_scratch_key);
+    auto *buf = static_cast<ThreadScratch *>(pthread_getspecific(s_scratch_key));
+    if (!buf) {
+        buf = static_cast<ThreadScratch *>(std::calloc(1, sizeof(ThreadScratch)));
+        if (!buf)
+            return nullptr;
+        pthread_setspecific(s_scratch_key, buf);
+    }
+    if (buf->capacity < bytes) {
+        auto *grown = static_cast<uint8_t *>(std::realloc(buf->data, bytes));
+        if (!grown)
+            return nullptr;
+        buf->data = grown;
+        buf->capacity = bytes;
+    }
+    return buf->data;
+}
+
 bool is_gles3_context(GlGetStringFn get_string_fn) {
-    if (!get_string_fn)
-        return false;
-    const char *ver = reinterpret_cast<const char *>(get_string_fn(GL_VERSION));
+    // prefer unspoofed glGetString trampoline so gpu_spoof version overrides cannot hide ES 3.0 PBO state
+    const char *ver = GpuSpoofController::get_real_gl_string(GL_VERSION);
+    if (!ver && get_string_fn) {
+        ver = reinterpret_cast<const char *>(get_string_fn(GL_VERSION));
+    }
     return ver && strstr(ver, "OpenGL ES 3.") != nullptr;
 }
 
@@ -148,32 +194,33 @@ void handle_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         const auto *src_bytes = static_cast<const uint8_t *>(pixels);
         bool needs_resize = (target_w != width || target_h != height);
 
-        // reuse thread-local scratch buffers to avoid per-upload heap churn
-        static thread_local std::vector<uint8_t> t_scratch;
-
         // single-pass fused downsample + 16-bit conversion when force_16bit is active
         if (cfg.force_16bit) {
             size_t dst16_bytes = aligned_row_bytes(target_w, 2, unpack_align) * static_cast<size_t>(target_h);
-            t_scratch.resize(dst16_bytes);
+            uint8_t *scratch = acquire_thread_scratch(dst16_bytes);
+            if (!scratch) {
+                orig_fn(target, level, internalformat, width, height, border, format, type, pixels);
+                return;
+            }
             GLint out_internal = resolve_16bit_internalformat(internalformat, format);
             if (format == GL_RGBA) {
                 if (needs_resize) {
-                    downsample_and_convert_rgba4444(src_bytes, width, height, unpack_align, t_scratch.data(), target_w, target_h);
+                    downsample_and_convert_rgba4444(src_bytes, width, height, unpack_align, scratch, target_w, target_h);
                 } else {
-                    convert_rgba8888_to_rgba4444(src_bytes, target_w, target_h, unpack_align, t_scratch.data());
+                    convert_rgba8888_to_rgba4444(src_bytes, target_w, target_h, unpack_align, scratch);
                 }
                 orig_fn(target, level, out_internal, target_w, target_h, border,
-                        GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, t_scratch.data());
+                        GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, scratch);
                 return;
             }
             if (format == GL_RGB) {
                 if (needs_resize) {
-                    downsample_and_convert_rgb565(src_bytes, width, height, unpack_align, t_scratch.data(), target_w, target_h);
+                    downsample_and_convert_rgb565(src_bytes, width, height, unpack_align, scratch, target_w, target_h);
                 } else {
-                    convert_rgb888_to_rgb565(src_bytes, target_w, target_h, unpack_align, t_scratch.data());
+                    convert_rgb888_to_rgb565(src_bytes, target_w, target_h, unpack_align, scratch);
                 }
                 orig_fn(target, level, out_internal, target_w, target_h, border,
-                        GL_RGB, GL_UNSIGNED_SHORT_5_6_5, t_scratch.data());
+                        GL_RGB, GL_UNSIGNED_SHORT_5_6_5, scratch);
                 return;
             }
         }
@@ -181,9 +228,13 @@ void handle_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         const uint8_t *final_src = src_bytes;
         if (needs_resize) {
             size_t dst_bytes = aligned_row_bytes(target_w, channels, unpack_align) * static_cast<size_t>(target_h);
-            t_scratch.resize(dst_bytes);
-            downsample_pixels(src_bytes, width, height, channels, unpack_align, t_scratch.data(), target_w, target_h);
-            final_src = t_scratch.data();
+            uint8_t *scratch = acquire_thread_scratch(dst_bytes);
+            if (!scratch) {
+                orig_fn(target, level, internalformat, width, height, border, format, type, pixels);
+                return;
+            }
+            downsample_pixels(src_bytes, width, height, channels, unpack_align, scratch, target_w, target_h);
+            final_src = scratch;
         }
 
         orig_fn(target, level, internalformat, target_w, target_h, border, format, type, final_src);

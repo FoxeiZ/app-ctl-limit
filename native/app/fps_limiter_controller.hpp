@@ -34,6 +34,7 @@ private:
     std::mutex mutex_;
     std::atomic<bool> enabled_ { false };
     std::atomic<uint32_t> target_fps_ { 60 };
+    bool live_signal_needed_ = false;
     uint64_t frame_interval_ns_ = 16666666;
     uint64_t last_presentation_ns_ = 0;
     uint64_t frame_count_ = 0;
