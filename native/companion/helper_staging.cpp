@@ -244,39 +244,45 @@ bool copy_file_atomic(const char *src, const char *dst, const char *dir_for_cont
     if (!src || !dst)
         return false;
 
-    FileMeta src_meta{};
-    if (!read_file_meta(src, &src_meta) || src_meta.is_dir || src_meta.size <= 0)
-        return false;
-
     const uint64_t seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
     char tmp_path[PATH_MAX];
 #if defined(_WIN32)
-    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
-    if (!format_path(tmp_path, sizeof(tmp_path), "%s.tmp.%lu.%llu",
-                     dst, pid, static_cast<unsigned long long>(seq))) {
-        return false;
-    }
     const int in_fd = _open(src, _O_RDONLY | _O_BINARY);
     if (in_fd < 0)
         return false;
+    struct _stat64 src_st{};
+    if (_fstat64(in_fd, &src_st) != 0 || (src_st.st_mode & _S_IFREG) == 0 || src_st.st_size <= 0) {
+        _close(in_fd);
+        return false;
+    }
+
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+    if (!format_path(tmp_path, sizeof(tmp_path), "%s.tmp.%lu.%llu",
+                     dst, pid, static_cast<unsigned long long>(seq))) {
+        _close(in_fd);
+        return false;
+    }
     const int out_fd = _open(tmp_path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
     if (out_fd < 0) {
         _close(in_fd);
         return false;
     }
 #else
-    struct stat src_st{};
-    if (stat(src, &src_st) != 0)
+    const int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (in_fd < 0)
         return false;
+    struct stat src_st{};
+    if (fstat(in_fd, &src_st) != 0 || !S_ISREG(src_st.st_mode) || src_st.st_size <= 0) {
+        close(in_fd);
+        return false;
+    }
 
     const long pid = static_cast<long>(getpid());
     if (!format_path(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu",
                      dst, pid, static_cast<unsigned long long>(seq))) {
+        close(in_fd);
         return false;
     }
-    const int in_fd = open(src, O_RDONLY | O_CLOEXEC);
-    if (in_fd < 0)
-        return false;
     const int out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (out_fd < 0) {
         close(in_fd);
@@ -316,8 +322,8 @@ bool copy_file_atomic(const char *src, const char *dst, const char *dir_for_cont
         return false;
     }
     struct _utimbuf times{};
-    times.actime = static_cast<__time64_t>(src_meta.mtime_sec);
-    times.modtime = static_cast<__time64_t>(src_meta.mtime_sec);
+    times.actime = static_cast<__time64_t>(src_st.st_mtime);
+    times.modtime = static_cast<__time64_t>(src_st.st_mtime);
     _utime(tmp_path, &times);
     if (!MoveFileExA(tmp_path, dst, MOVEFILE_REPLACE_EXISTING)) {
         _unlink(tmp_path);
