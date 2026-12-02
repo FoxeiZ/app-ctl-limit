@@ -538,6 +538,46 @@ void test_cgroup_and_cpuset_subsystems() {
     fs::remove_all(root, ec);
 }
 
+void test_proc_cgroup_attachment_matching() {
+    const std::string pkg = "com.example.game";
+
+    EXPECT_TRUE(is_cpuset_content_attached("/zygisk_throttler/com.example.game\n", pkg));
+    EXPECT_TRUE(!is_cpuset_content_attached("/top-app\n", pkg));
+    EXPECT_TRUE(!is_cpuset_content_attached("/foreground\n", pkg));
+    EXPECT_TRUE(!is_cpuset_content_attached("/zygisk_throttler/com.example.game.pro\n", pkg));
+    EXPECT_TRUE(!is_cpuset_content_attached("", pkg));
+    EXPECT_TRUE(!is_cpuset_content_attached(nullptr, pkg));
+
+    // cpuset line matching must not satisfy cgroup v1 cpu check when 2:cpu:/top-app drifted
+    const char *v1_cpuset_only =
+        "4:schedtune:/top-app\n"
+        "3:cpuset:/zygisk_throttler/com.example.game\n"
+        "2:cpu:/top-app\n"
+        "1:blkio:/\n"
+        "0::/uid_10444/pid_100\n";
+    EXPECT_TRUE(!is_cpu_cgroup_content_attached(v1_cpuset_only, pkg));
+
+    const char *v1_cpu_attached =
+        "3:cpuset:/top-app\n"
+        "2:cpu:/zygisk_throttler/com.example.game\n"
+        "0::/uid_10444/pid_100\n";
+    EXPECT_TRUE(is_cpu_cgroup_content_attached(v1_cpu_attached, pkg));
+
+    const char *v1_cpu_combo =
+        "2:cpuacct,cpu:/zygisk_throttler/com.example.game\n";
+    EXPECT_TRUE(is_cpu_cgroup_content_attached(v1_cpu_combo, pkg));
+
+    const char *v1_cpuacct_only =
+        "3:cpuacct:/zygisk_throttler/com.example.game\n"
+        "2:cpu:/\n";
+    EXPECT_TRUE(!is_cpu_cgroup_content_attached(v1_cpuacct_only, pkg));
+
+    EXPECT_TRUE(is_cpu_cgroup_content_attached("0::/zygisk_throttler/com.example.game\n", pkg));
+    EXPECT_TRUE(!is_cpu_cgroup_content_attached("0::/uid_10444/pid_100\n", pkg));
+    EXPECT_TRUE(!is_cpu_cgroup_content_attached("2:cpu:/zygisk_throttler/com.example.game2\n", pkg));
+    EXPECT_TRUE(!is_cpu_cgroup_content_attached(nullptr, pkg));
+}
+
 } // namespace
 
 int main() {
@@ -551,6 +591,7 @@ int main() {
     test_texture_math();
     test_resolution_math();
     test_cgroup_and_cpuset_subsystems();
+    test_proc_cgroup_attachment_matching();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test check(s) failed\n";

@@ -222,4 +222,68 @@ bool CgroupSubsystem::apply_to_process(int pid, const AppConfig &config) {
     return attach_pid(pkg, pid);
 }
 
+bool is_cpu_cgroup_content_attached(const char *cgroup_content, const std::string &pkg) {
+    if (!cgroup_content || pkg.empty())
+        return false;
+
+    const std::string expected = "/zygisk_throttler/" + pkg;
+    bool saw_v1_cpu = false;
+    bool v1_match = false;
+    bool saw_v2 = false;
+    bool v2_match = false;
+
+    std::string content(cgroup_content);
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t nl = content.find('\n', pos);
+        if (nl == std::string::npos)
+            nl = content.size();
+
+        std::string line = content.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        pos = nl + 1;
+
+        size_t c1 = line.find(':');
+        if (c1 == std::string::npos)
+            continue;
+        size_t c2 = line.find(':', c1 + 1);
+        if (c2 == std::string::npos)
+            continue;
+
+        std::string controllers = line.substr(c1 + 1, c2 - (c1 + 1));
+        std::string path = line.substr(c2 + 1);
+
+        if (controllers.empty()) {
+            saw_v2 = true;
+            v2_match = (path == expected);
+            continue;
+        }
+
+        // match exact comma-delimited "cpu" controller token so "cpuset" or "cpuacct" alone does not count
+        bool has_cpu = false;
+        size_t tok_start = 0;
+        while (tok_start <= controllers.size()) {
+            size_t comma = controllers.find(',', tok_start);
+            if (comma == std::string::npos)
+                comma = controllers.size();
+            if (controllers.compare(tok_start, comma - tok_start, "cpu") == 0) {
+                has_cpu = true;
+                break;
+            }
+            tok_start = comma + 1;
+        }
+        if (has_cpu) {
+            saw_v1_cpu = true;
+            v1_match = (path == expected);
+        }
+    }
+
+    if (saw_v1_cpu)
+        return v1_match;
+    if (saw_v2)
+        return v2_match;
+    return false;
+}
+
 } // namespace throttler

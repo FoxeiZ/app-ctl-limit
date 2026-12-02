@@ -143,4 +143,15 @@ bool CpusetSubsystem::unthrottle_process(int pid, const std::string &pkg) {
     return true;
 }
 
+bool is_cpuset_content_attached(const char *cpuset_content, const std::string &pkg) {
+    if (!cpuset_content || pkg.empty())
+        return false;
+
+    std::string view(cpuset_content);
+    while (!view.empty() && (view.back() == '\n' || view.back() == '\r' || view.back() == ' ')) {
+        view.pop_back();
+    }
+    return view == ("/zygisk_throttler/" + pkg);
+}
+
 } // namespace throttler

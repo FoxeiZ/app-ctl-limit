@@ -10,6 +10,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -97,20 +98,24 @@ bool read_proc_leaf(int32_t pid, const char *leaf, char *buf, size_t buf_size, b
     return true;
 }
 
+bool is_pid_alive(int32_t pid) {
+    if (pid <= 0)
+        return false;
+    return kill(pid, 0) == 0 || errno == EPERM;
+}
+
 bool is_cpuset_attached(int32_t pid, const std::string &pkg, bool *out_exited) {
     char buf[256];
     if (!read_proc_leaf(pid, "cpuset", buf, sizeof(buf), out_exited))
         return false;
-    const std::string expected = "/zygisk_throttler/" + pkg;
-    return expected == buf;
+    return is_cpuset_content_attached(buf, pkg);
 }
 
 bool is_cpu_cgroup_attached(int32_t pid, const std::string &pkg, bool *out_exited) {
     char buf[1024];
     if (!read_proc_leaf(pid, "cgroup", buf, sizeof(buf), out_exited))
         return false;
-    const std::string expected = "/zygisk_throttler/" + pkg;
-    return strstr(buf, expected.c_str()) != nullptr;
+    return is_cpu_cgroup_content_attached(buf, pkg);
 }
 
 } // namespace
@@ -233,9 +238,8 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
                     }
                 }
             }
-            if (cfg.affinity.enabled || cfg.cpu_quota.enabled) {
-                track_process(req.pid, cfg.package_name);
-            }
+            // track even if cpu controls start disabled so live zctl changes persist across top-app moves
+            track_process(req.pid, cfg.package_name);
         }
 
         // graphics features need ShadowHook's helper before the app hooks in
@@ -308,9 +312,7 @@ void CompanionManager::handle_apply_root(int fd, const IpcHeader &hdr) {
             }
         }
     }
-    if (cfg.affinity.enabled || cfg.cpu_quota.enabled) {
-        track_process(req.pid, cfg.package_name);
-    }
+    track_process(req.pid, cfg.package_name);
 
     resp.success = all_ok ? 1 : 0;
     if (!all_ok) {
@@ -390,19 +392,22 @@ void CompanionManager::reconcile_loop() {
         std::vector<int32_t> stale_pids;
 
         for (const auto &proc : snapshot) {
-            if (now - proc.registered_at < std::chrono::seconds(5))
-                fast_poll = true;
+            if (!is_pid_alive(proc.pid)) {
+                stale_pids.push_back(proc.pid);
+                continue;
+            }
 
             auto app_cfg_opt = ConfigManager::instance().find_app_config(proc.package_name);
             if (!app_cfg_opt.has_value()) {
-                stale_pids.push_back(proc.pid);
                 continue;
             }
             const AppConfig &cfg = app_cfg_opt.value();
             if (!cfg.affinity.enabled && !cfg.cpu_quota.enabled) {
-                stale_pids.push_back(proc.pid);
                 continue;
             }
+
+            if (now - proc.registered_at < std::chrono::seconds(5))
+                fast_poll = true;
 
             bool exited = false;
             const bool cpuset_drifted = cfg.affinity.enabled && !is_cpuset_attached(proc.pid, cfg.package_name, &exited);

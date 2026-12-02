@@ -32,6 +32,8 @@ private:
     static bool write_file(const std::string &path, const std::string &content);
 };
 
+bool is_cpu_cgroup_content_attached(const char *cgroup_content, const std::string &pkg);
+
 } // namespace throttler
 
 #endif

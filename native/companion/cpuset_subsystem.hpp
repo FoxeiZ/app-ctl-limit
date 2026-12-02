@@ -26,6 +26,8 @@ private:
     static std::string read_file(const std::string &path);
 };
 
+bool is_cpuset_content_attached(const char *cpuset_content, const std::string &pkg);
+
 } // namespace throttler
 
 #endif
