@@ -119,6 +119,7 @@ thread_local GLuint t_bound_draw_fbo = 0;
 thread_local bool t_fbo_tracked = false;
 thread_local bool t_clamped_fbo0_this_frame = false;
 thread_local bool t_bypass_query_filter = false;
+thread_local uint64_t t_context_epoch = 0;
 
 SetBuffersGeometryFn orig_nw_setBuffersGeometry = nullptr;
 SetBuffersGeometryFn orig_android_setBuffersGeometry = nullptr;
@@ -183,6 +184,7 @@ EGLBoolean hooked_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface rea
     t_fbo_tracked = false;
     t_bound_draw_fbo = 0;
     t_clamped_fbo0_this_frame = false;
+    ++t_context_epoch;
     auto fn = s_orig_eglMakeCurrent_gpa.load(std::memory_order_acquire);
     if (!fn)
         fn = orig_eglMakeCurrent;
@@ -577,6 +579,9 @@ void ResolutionController::sync_atomics_locked() {
     atomic_orig_h_.store(orig_h_, std::memory_order_release);
     atomic_scaled_w_.store(scaled_w_, std::memory_order_release);
     atomic_scaled_h_.store(scaled_h_, std::memory_order_release);
+    atomic_scale_.store(config_.scale, std::memory_order_release);
+    atomic_fixed_w_.store(config_.fixed_width, std::memory_order_release);
+    atomic_fixed_h_.store(config_.fixed_height, std::memory_order_release);
 }
 
 bool ResolutionController::init(const AppConfig &config) {
@@ -612,6 +617,20 @@ int32_t ResolutionController::get_scaled_width(int32_t base_width) const {
 int32_t ResolutionController::get_scaled_height(int32_t base_height) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return get_scaled_height_locked(base_height);
+}
+
+void ResolutionController::get_scaled_dimensions_fast(int32_t base_w, int32_t base_h,
+                                                      int32_t &out_w, int32_t &out_h) const {
+    bool is_enabled = enabled_.load(std::memory_order_acquire);
+    float scale = atomic_scale_.load(std::memory_order_acquire);
+    int32_t fixed_w = atomic_fixed_w_.load(std::memory_order_acquire);
+    int32_t fixed_h = atomic_fixed_h_.load(std::memory_order_acquire);
+    int32_t orig_w = atomic_orig_w_.load(std::memory_order_acquire);
+    int32_t orig_h = atomic_orig_h_.load(std::memory_order_acquire);
+    int32_t scaled_w = atomic_scaled_w_.load(std::memory_order_acquire);
+    int32_t scaled_h = atomic_scaled_h_.load(std::memory_order_acquire);
+    out_w = resolution_math::compute_scaled_dim(is_enabled, scale, fixed_w, base_w, orig_w, scaled_w);
+    out_h = resolution_math::compute_scaled_dim(is_enabled, scale, fixed_h, base_h, orig_h, scaled_h);
 }
 
 void ResolutionController::record_surface_pair_locked(int32_t w, int32_t h) {
@@ -1112,8 +1131,9 @@ void ResolutionController::on_pre_egl_swap(void *egl_display, void *egl_surface)
         return;
     }
 
-    int32_t src_w = get_scaled_width(surf_w);
-    int32_t src_h = get_scaled_height(surf_h);
+    int32_t src_w = 0;
+    int32_t src_h = 0;
+    get_scaled_dimensions_fast(surf_w, surf_h, src_w, src_h);
     if (!resolution_math::should_upscale_viewport(src_w, src_h, surf_w, surf_h)) {
         return;
     }
@@ -1131,6 +1151,7 @@ void ResolutionController::on_pre_egl_swap(void *egl_display, void *egl_surface)
                                 : (orig_glBindFramebuffer ? orig_glBindFramebuffer : procs.glBindFramebuffer);
 
     thread_local EGLContext t_blit_ctx = EGL_NO_CONTEXT;
+    thread_local uint64_t t_blit_ctx_epoch = 0;
     thread_local GLuint t_blit_fbo = 0;
     thread_local GLuint t_blit_rbo = 0;
     thread_local int32_t t_blit_w = 0;
@@ -1138,18 +1159,24 @@ void ResolutionController::on_pre_egl_swap(void *egl_display, void *egl_surface)
 
     GLint prev_read_fbo = 0;
     GLint prev_draw_fbo = 0;
-    GLint prev_rbo = 0;
     procs.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
     procs.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
-    procs.glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rbo);
 
     bool scissor_was_enabled = (procs.glIsEnabled(GL_SCISSOR_TEST) != GL_FALSE);
     if (scissor_was_enabled) {
         procs.glDisable(GL_SCISSOR_TEST);
     }
 
-    bool fbo_alive = (t_blit_fbo != 0 && t_blit_ctx == cur_ctx &&
-                      (!procs.glIsFramebuffer || procs.glIsFramebuffer(t_blit_fbo) != GL_FALSE));
+    // skip per-frame glIsFramebuffer check when context and eglMakeCurrent epoch are unchanged
+    bool fbo_alive = false;
+    if (t_blit_fbo != 0 && t_blit_ctx == cur_ctx) {
+        if (t_blit_ctx_epoch == t_context_epoch) {
+            fbo_alive = true;
+        } else if (!procs.glIsFramebuffer || procs.glIsFramebuffer(t_blit_fbo) != GL_FALSE) {
+            t_blit_ctx_epoch = t_context_epoch;
+            fbo_alive = true;
+        }
+    }
     if (!fbo_alive) {
         t_blit_fbo = 0;
         t_blit_rbo = 0;
@@ -1158,9 +1185,12 @@ void ResolutionController::on_pre_egl_swap(void *egl_display, void *egl_surface)
         procs.glGenFramebuffers(1, &t_blit_fbo);
         procs.glGenRenderbuffers(1, &t_blit_rbo);
         t_blit_ctx = cur_ctx;
+        t_blit_ctx_epoch = t_context_epoch;
     }
 
     if (t_blit_w != src_w || t_blit_h != src_h) {
+        GLint prev_rbo = 0;
+        procs.glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rbo);
         procs.glBindRenderbuffer(GL_RENDERBUFFER, t_blit_rbo);
         procs.glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, src_w, src_h);
         bind_fb(GL_DRAW_FRAMEBUFFER, t_blit_fbo);

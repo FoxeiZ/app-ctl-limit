@@ -86,7 +86,7 @@ struct PresentationScope {
 
 void pace_fallback_surface(const char *label, std::atomic<uint64_t> &counter) {
     uint64_t c = counter.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (c <= 5 || c % 30 == 0) {
+    if (c <= 5 || c % 600 == 0) {
         LOGD("%s: count=%llu, tid=%d", label, static_cast<unsigned long long>(c), gettid());
     }
     FpsLimiterController::instance().pace_frame(true);
@@ -134,7 +134,7 @@ EGLBoolean handle_egl_swap(EGLDisplay dpy, EGLSurface surf, EGLSwapBuffersFn ori
     s_has_egl_or_vk.store(true, std::memory_order_relaxed);
     if (scope.should_pace() && should_pace_graphics_thread()) {
         uint64_t c = counter.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (c <= 5 || c % 30 == 0) {
+        if (c <= 5 || c % 600 == 0) {
             LOGD("%s: count=%llu, tid=%d", label, static_cast<unsigned long long>(c), gettid());
         }
         FpsLimiterController::instance().pace_frame(false);
@@ -171,7 +171,7 @@ EGLBoolean handle_egl_swap_damage(EGLDisplay dpy, EGLSurface surf, const EGLint 
     s_has_egl_or_vk.store(true, std::memory_order_relaxed);
     if (scope.should_pace() && should_pace_graphics_thread()) {
         uint64_t c = counter.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (c <= 5 || c % 30 == 0) {
+        if (c <= 5 || c % 600 == 0) {
             LOGD("%s: count=%llu, tid=%d", label, static_cast<unsigned long long>(c), gettid());
         }
         FpsLimiterController::instance().pace_frame(false);
@@ -221,7 +221,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hooked_vkQueuePresentKHR(VkQueue queue, const VkP
     if (scope.should_pace() && should_pace_graphics_thread()) {
         static std::atomic<uint64_t> count { 0 };
         uint64_t c = count.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (c <= 5 || c % 30 == 0) {
+        if (c <= 5 || c % 600 == 0) {
             LOGD("vkQueuePresentKHR: count=%llu, tid=%d",
                  static_cast<unsigned long long>(c), gettid());
         }

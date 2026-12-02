@@ -210,6 +210,12 @@ void FpsLimiterController::pace_frame(bool is_fallback_surface) {
                 } else {
                     last_presentation_ns_ = now_ns;
                 }
+
+                // merge frame accounting into the first lock whenever no sleep is required
+                if (sleep_target_ns == 0) {
+                    account_frame_locked(now_ns, frame_delta_ns, is_enabled, cur_target, report_fps, report_ft_ms);
+                    account_frame = false;
+                }
             }
         }
     }
@@ -221,43 +227,48 @@ void FpsLimiterController::pace_frame(bool is_fallback_surface) {
 
     if (account_frame) {
         std::lock_guard<std::mutex> lock(mutex_);
-        frame_count_++;
-        fps_window_frames_++;
-        uint64_t current_ns = (sleep_target_ns > 0) ? sys_utils::get_monotonic_ns() : now_ns;
-
-        // update overlay metrics window every 500ms
-        uint64_t window_elapsed_ns = (current_ns > fps_window_start_ns_) ? (current_ns - fps_window_start_ns_) : 0;
-        if (window_elapsed_ns >= 500000000ULL) {
-            double elapsed_sec = static_cast<double>(window_elapsed_ns) / 1e9;
-            current_calculated_fps_ = static_cast<double>(fps_window_frames_) / elapsed_sec;
-            current_frame_time_ms_ = (current_calculated_fps_ > 0.0) ? (1000.0 / current_calculated_fps_) : 0.0;
-            fps_window_frames_ = 0;
-            fps_window_start_ns_ = current_ns;
-        }
-
-        if (current_calculated_fps_ == 0.0 && frame_delta_ns > 0) {
-            report_fps = 1000000000.0 / static_cast<double>(frame_delta_ns);
-            report_ft_ms = static_cast<double>(frame_delta_ns) / 1e6;
-        } else {
-            report_fps = current_calculated_fps_;
-            report_ft_ms = current_frame_time_ms_;
-        }
-
-        if (current_ns >= last_log_ns_ + 2000000000ULL) {
-            if (is_enabled) {
-                double elapsed_sec = static_cast<double>(current_ns - last_log_ns_) / 1e9;
-                double actual_fps = static_cast<double>(frame_count_) / elapsed_sec;
-                LOGD("pacing active: ~%.1f fps (target: %u fps, frames: %llu)",
-                     actual_fps, cur_target, static_cast<unsigned long long>(frame_count_));
-            }
-            frame_count_ = 0;
-            last_log_ns_ = current_ns;
-        }
+        account_frame_locked(sys_utils::get_monotonic_ns(), frame_delta_ns, is_enabled, cur_target, report_fps, report_ft_ms);
     }
 
     if (run_callbacks) {
         FpsOverlayController::instance().on_frame(report_fps, report_ft_ms, effective_target);
         ResolutionController::instance().on_frame();
+    }
+}
+
+void FpsLimiterController::account_frame_locked(uint64_t current_ns, uint64_t frame_delta_ns,
+                                                bool is_enabled, uint32_t cur_target,
+                                                double &report_fps, double &report_ft_ms) {
+    frame_count_++;
+    fps_window_frames_++;
+
+    // update overlay metrics window every 500ms
+    uint64_t window_elapsed_ns = (current_ns > fps_window_start_ns_) ? (current_ns - fps_window_start_ns_) : 0;
+    if (window_elapsed_ns >= 500000000ULL) {
+        double elapsed_sec = static_cast<double>(window_elapsed_ns) / 1e9;
+        current_calculated_fps_ = static_cast<double>(fps_window_frames_) / elapsed_sec;
+        current_frame_time_ms_ = (current_calculated_fps_ > 0.0) ? (1000.0 / current_calculated_fps_) : 0.0;
+        fps_window_frames_ = 0;
+        fps_window_start_ns_ = current_ns;
+    }
+
+    if (current_calculated_fps_ == 0.0 && frame_delta_ns > 0) {
+        report_fps = 1000000000.0 / static_cast<double>(frame_delta_ns);
+        report_ft_ms = static_cast<double>(frame_delta_ns) / 1e6;
+    } else {
+        report_fps = current_calculated_fps_;
+        report_ft_ms = current_frame_time_ms_;
+    }
+
+    if (current_ns >= last_log_ns_ + 2000000000ULL) {
+        if (is_enabled) {
+            double elapsed_sec = static_cast<double>(current_ns - last_log_ns_) / 1e9;
+            double actual_fps = static_cast<double>(frame_count_) / elapsed_sec;
+            LOGD("pacing active: ~%.1f fps (target: %u fps, frames: %llu)",
+                 actual_fps, cur_target, static_cast<unsigned long long>(frame_count_));
+        }
+        frame_count_ = 0;
+        last_log_ns_ = current_ns;
     }
 }
 

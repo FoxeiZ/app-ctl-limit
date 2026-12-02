@@ -30,6 +30,7 @@ public:
     void filter_surface_query(int32_t attribute, int32_t *value);
     int32_t get_scaled_width(int32_t base_width = 0) const;
     int32_t get_scaled_height(int32_t base_height = 0) const;
+    void get_scaled_dimensions_fast(int32_t base_w, int32_t base_h, int32_t &out_w, int32_t &out_h) const;
     int32_t get_orig_width() const { return atomic_orig_w_.load(std::memory_order_acquire); }
     int32_t get_orig_height() const { return atomic_orig_h_.load(std::memory_order_acquire); }
     void record_max_dimensions(int32_t w, int32_t h);
@@ -67,6 +68,9 @@ private:
     std::atomic<int32_t> atomic_orig_h_ { 0 };
     std::atomic<int32_t> atomic_scaled_w_ { 0 };
     std::atomic<int32_t> atomic_scaled_h_ { 0 };
+    std::atomic<float> atomic_scale_ { 1.0f };
+    std::atomic<int32_t> atomic_fixed_w_ { 0 };
+    std::atomic<int32_t> atomic_fixed_h_ { 0 };
     ResolutionConfig config_;
     std::string package_name_;
 

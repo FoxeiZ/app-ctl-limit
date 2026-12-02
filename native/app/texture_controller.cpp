@@ -27,12 +27,14 @@ namespace {
 using TexImage2DFn = void (*)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
 using GlGetIntegervFn = void (*)(GLenum, GLint *);
 using GlGetStringFn = const GLubyte *(*)(GLenum);
+using EglGetCurrentContextFn = void *(*)();
 
 TexImage2DFn orig_gles2_glTexImage2D = nullptr;
 TexImage2DFn orig_gles3_glTexImage2D = nullptr;
 TexImage2DFn orig_gles1_glTexImage2D = nullptr;
 std::atomic<GlGetIntegervFn> s_glGetIntegerv { nullptr };
 std::atomic<GlGetStringFn> s_glGetString { nullptr };
+std::atomic<EglGetCurrentContextFn> s_eglGetCurrentContext { nullptr };
 
 using texture_math::aligned_row_bytes;
 using texture_math::compute_texture_target_dims;
@@ -86,12 +88,35 @@ uint8_t *acquire_thread_scratch(size_t bytes) {
 }
 
 bool is_gles3_context(GlGetStringFn get_string_fn) {
+    EglGetCurrentContextFn get_ctx = s_eglGetCurrentContext.load(std::memory_order_acquire);
+    if (!get_ctx) {
+        void *egl = dlopen("libEGL.so", RTLD_NOW | RTLD_NOLOAD);
+        if (egl) {
+            get_ctx = reinterpret_cast<EglGetCurrentContextFn>(dlsym(egl, "eglGetCurrentContext"));
+            if (get_ctx)
+                s_eglGetCurrentContext.store(get_ctx, std::memory_order_release);
+            dlclose(egl);
+        }
+    }
+
+    thread_local void *t_gles3_ctx = nullptr;
+    thread_local int8_t t_gles3_cached = -1;
+    void *cur_ctx = get_ctx ? get_ctx() : nullptr;
+    if (cur_ctx && cur_ctx == t_gles3_ctx && t_gles3_cached >= 0) {
+        return t_gles3_cached != 0;
+    }
+
     // prefer unspoofed glGetString trampoline so gpu_spoof version overrides cannot hide ES 3.0 PBO state
     const char *ver = GpuSpoofController::get_real_gl_string(GL_VERSION);
     if (!ver && get_string_fn) {
         ver = reinterpret_cast<const char *>(get_string_fn(GL_VERSION));
     }
-    return ver && strstr(ver, "OpenGL ES 3.") != nullptr;
+    bool is_es3 = (ver && strstr(ver, "OpenGL ES 3.") != nullptr);
+    if (cur_ctx && ver) {
+        t_gles3_ctx = cur_ctx;
+        t_gles3_cached = is_es3 ? 1 : 0;
+    }
+    return is_es3;
 }
 
 bool has_non_standard_unpack_state(int &out_align) {

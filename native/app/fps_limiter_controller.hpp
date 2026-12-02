@@ -31,6 +31,10 @@ public:
 private:
     FpsLimiterController() = default;
 
+    void account_frame_locked(uint64_t current_ns, uint64_t frame_delta_ns,
+                              bool is_enabled, uint32_t cur_target,
+                              double &report_fps, double &report_ft_ms);
+
     std::mutex mutex_;
     std::atomic<bool> enabled_ { false };
     std::atomic<uint32_t> target_fps_ { 60 };
