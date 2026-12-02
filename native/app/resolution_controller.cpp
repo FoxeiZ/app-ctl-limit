@@ -330,7 +330,8 @@ int32_t hooked_android_ANativeWindow_getHeight(ANativeWindow *window) {
 
 ANativeWindow *handle_fromSurface(JNIEnv *env, jobject surface, ANativeWindowFromSurfaceFn orig_fn) {
     ANativeWindow *win = orig_fn ? orig_fn(env, surface) : nullptr;
-    if (win) {
+    // skip main UI thread and HWUI RenderThread so ViewRootImpl window surfaces (VRI[...]) are never resized
+    if (win && getpid() != gettid() && !is_hwui_render_thread()) {
         ResolutionController::instance().on_native_window_acquired(win);
     }
     return win;
@@ -890,8 +891,7 @@ void ResolutionController::reload_config_from_file() {
         LOGI("live reloaded resolution config: enabled=%d, scale=%.2f, fixed=%dx%d, mode=%d",
              config_.enabled ? 1 : 0, config_.scale, config_.fixed_width, config_.fixed_height, static_cast<int>(config_.mode));
 
-        if (hooks_installed_.load(std::memory_order_acquire) &&
-            (config_.mode != ResolutionMode::VIEWPORT || dex_loaded_ || prev_mode != ResolutionMode::VIEWPORT)) {
+        if (hooks_installed_.load(std::memory_order_acquire)) {
             res_dirty_.store(true, std::memory_order_release);
         }
 
@@ -942,7 +942,7 @@ bool ResolutionController::load_dex_class_locked(JNIEnv *env) {
 
     hook_class_ = cls;
     apply_resolution_mid_ = env->GetStaticMethodID(hook_class_, "applyResolutionScale",
-                                                   "(Landroid/app/Activity;ZFII)V");
+                                                   "(Landroid/app/Activity;ZZFII)V");
     if (jni_utils::clear_if_exception(env, "ResolutionHook.applyResolutionScale mid")) {
         LOGE("failed to get applyResolutionScale method ID in throttler.ResolutionHook");
     }
@@ -956,14 +956,16 @@ void ResolutionController::apply_resolution_to_activity_locked(JNIEnv *env, jobj
     if (!env || !activity || !hook_class_ || !apply_resolution_mid_)
         return;
     bool scale_surfaces = config_.enabled && config_.mode != ResolutionMode::VIEWPORT;
+    bool scale_touch = config_.enabled;
     env->CallStaticVoidMethod(hook_class_, apply_resolution_mid_, activity,
                               static_cast<jboolean>(scale_surfaces),
+                              static_cast<jboolean>(scale_touch),
                               static_cast<jfloat>(config_.scale),
                               static_cast<jint>(config_.fixed_width),
                               static_cast<jint>(config_.fixed_height));
     jni_utils::clear_if_exception(env, "ResolutionHook.applyResolutionScale");
-    LOGI("applied Java SurfaceHolder resolution scale: enabled=%d, scale=%.2f, fixed=%dx%d",
-         scale_surfaces ? 1 : 0, config_.scale, config_.fixed_width, config_.fixed_height);
+    LOGI("applied Java ResolutionHook: surfaces=%d, touch=%d, scale=%.2f, fixed=%dx%d",
+         scale_surfaces ? 1 : 0, scale_touch ? 1 : 0, config_.scale, config_.fixed_width, config_.fixed_height);
 }
 
 void ResolutionController::on_frame() {
@@ -979,8 +981,6 @@ void ResolutionController::on_frame() {
         if (!env)
             return;
         std::lock_guard<std::mutex> lock(mutex_);
-        if (config_.mode == ResolutionMode::VIEWPORT && !dex_loaded_)
-            return;
         if (load_dex_class_locked(env)) {
             jobject act = jni_utils::get_foreground_activity(env);
             if (act) {
@@ -1364,19 +1364,15 @@ void ResolutionController::install_hooks() {
 
 void ResolutionController::post_specialize() {
     bool enabled = false;
-    ResolutionMode mode = ResolutionMode::AUTO;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         enabled = config_.enabled;
-        mode = config_.mode;
     }
     if (!enabled) {
         return;
     }
     install_hooks();
-    if (mode != ResolutionMode::VIEWPORT) {
-        res_dirty_.store(true, std::memory_order_release);
-    }
+    res_dirty_.store(true, std::memory_order_release);
 }
 
 void ResolutionController::shutdown() {

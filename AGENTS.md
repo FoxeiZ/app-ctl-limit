@@ -233,6 +233,10 @@ app-ctl-limit/
   - Run `uv run python build.py -t release check-elf` (also executed during `build.py zip`) to assert `libzygisk_throttler.so` `DT_NEEDED` is restricted to `{liblog.so, libdl.so, libm.so, libc.so}`, zero undefined `__cxa_thread_atexit*` imports exist, and `libshadowhook_nothing.so` preserves 16 KB `LOAD` alignment (`0x4000`) across all packaged ABIs.
   - When pulled device libraries exist under `test_dumps/libs/`, run `uv run python build.py check-hooks` to verify every hooked/dlsym-resolved symbol exists in its target `.so` across pulled Android ROM/ABI snapshots (skips cleanly if `test_dumps/libs/` is absent).
   - Use `uv run python build.py probe [--install] [-s <device>]` to build and install the reusable diagnostic harness in `tests/probe_apk/` (`com.throttler.probe`, kept outside `template/` and excluded from module zips) for deterministic on-device verification of GLES, Vulkan, sysprops, JNI `Build`, texture downscaling/16-bit/PBO, affinity, and `:sub` subprocess live sync.
+- **Tiered Verification & Walkthrough Standard**:
+  - **Host-only changes** (`build.py`, `tests/`, docs): static gates (`ruff check --no-fix`, `pyright`, `unittest`, `check-elf` / `check-hooks` as applicable) are sufficient.
+  - **Companion / CLI changes** (`native/companion/`, `native/cli/`): run static gates plus a targeted inline on-device `zctl` / cgroup / live-sync smoke check.
+  - **In-app hooks, graphics, resolution, or Java DEX changes** (`native/app/`, `java/throttler/`): follow `.agents/skills/zygisk-testing-verification/SKILL.md` to run the dual-device verification matrix (`M2101K6G` Adreno + `2409BRN2CA` Mali, `SELinux Enforcing`) with HWC/BLAST checks and record results in `walkthrough.md`. Run quick single-check smoke tests inline, and delegate multi-device, screenshot-heavy, or percentile-profiling runs to a `self` subagent so raw logs and image tokens stay out of the main conversation context.
 
 ---
 
