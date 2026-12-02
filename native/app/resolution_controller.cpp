@@ -296,6 +296,9 @@ int32_t hooked_android_ANativeWindow_setBuffersGeometry(ANativeWindow *window, i
 
 int32_t handle_getWidth(ANativeWindow *window, GetDimensionFn orig_fn) {
     int32_t real_w = orig_fn ? orig_fn(window) : 0;
+    if (is_hwui_render_thread()) {
+        return real_w;
+    }
     ResolutionConfig cfg = ResolutionController::instance().get_config();
     if (cfg.enabled && (cfg.mode == ResolutionMode::AUTO || cfg.mode == ResolutionMode::VIEWPORT) && real_w > 0) {
         return ResolutionController::instance().get_scaled_width(real_w);
@@ -313,6 +316,9 @@ int32_t hooked_android_ANativeWindow_getWidth(ANativeWindow *window) {
 
 int32_t handle_getHeight(ANativeWindow *window, GetDimensionFn orig_fn) {
     int32_t real_h = orig_fn ? orig_fn(window) : 0;
+    if (is_hwui_render_thread()) {
+        return real_h;
+    }
     ResolutionConfig cfg = ResolutionController::instance().get_config();
     if (cfg.enabled && (cfg.mode == ResolutionMode::AUTO || cfg.mode == ResolutionMode::VIEWPORT) && real_h > 0) {
         return ResolutionController::instance().get_scaled_height(real_h);
@@ -367,7 +373,7 @@ EGLSurface hooked_mali_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, 
 
 EGLBoolean handle_eglQuerySurface(EGLDisplay dpy, EGLSurface surf, EGLint attribute, EGLint *value, EglQuerySurfaceFn orig_fn) {
     EGLBoolean ret = orig_fn ? orig_fn(dpy, surf, attribute, value) : EGL_FALSE;
-    if (ret && value && !t_bypass_query_filter) {
+    if (ret && value && !t_bypass_query_filter && !is_hwui_render_thread()) {
         ResolutionController::instance().filter_surface_query(attribute, value);
     }
     return ret;
