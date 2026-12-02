@@ -74,7 +74,7 @@ This document defines the strict development standards, architectural invariants
 - **Tiered Verification & Walkthrough Standard**:
   - **Host-only changes** (`build.py`, `tests/`, docs): static gates (`ruff check --no-fix`, `pyright`, `unittest`, `check-elf` / `check-hooks` as applicable) are sufficient.
   - **Companion / CLI changes** (`native/companion/`, `native/cli/`): run static gates plus a targeted inline on-device `zctl` / cgroup / live-sync smoke check.
-  - **In-app hooks, graphics, resolution, or Java DEX changes** (`native/app/`, `java/throttler/`): follow `.agents/skills/zygisk-testing-verification/SKILL.md` to run the dual-device verification matrix (`M2101K6G` Adreno + `2409BRN2CA` Mali, `SELinux Enforcing`) with HWC/BLAST checks and record results in `walkthrough.md`. Run quick single-check smoke tests inline, and delegate multi-device, screenshot-heavy, or percentile-profiling runs to a `self` subagent so raw logs and image tokens stay out of the main conversation context.
+  - **In-app hooks, graphics, resolution, or Java DEX changes** (`native/app/`, `java/throttler/`): follow `.agents/skills/zygisk-testing-verification/SKILL.md` to run the dual-device verification matrix (`M2101K6G` Adreno + `2409BRN2CA` Mali, `SELinux Enforcing`) with HWC/BLAST checks and record results in `walkthrough.md`. Never run `flash -r` on `2409BRN2CA` (temp-root only — use hot-reload). Run quick single-check smoke tests inline, and delegate multi-device, screenshot-heavy, or percentile-profiling runs to a `self` subagent (explicitly instructing the subagent to read `.agents/skills/zygisk-testing-verification/SKILL.md` first) so raw logs and image tokens stay out of the main conversation context.
 
 ---
 

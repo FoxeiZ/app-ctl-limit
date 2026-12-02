@@ -2,7 +2,9 @@
 #include "helper_staging.hpp"
 #include "../ipc_io.hpp"
 
+#include <algorithm>
 #include <android/log.h>
+#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -61,6 +63,56 @@ bool ensure_shadowhook_helper(const char *package_name, int32_t uid, int32_t pid
                                               is_64bit);
 }
 
+bool read_proc_leaf(int32_t pid, const char *leaf, char *buf, size_t buf_size, bool *out_exited) {
+    if (out_exited)
+        *out_exited = false;
+    if (pid <= 0 || !leaf || !buf || buf_size < 2)
+        return false;
+
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/%s", pid, leaf);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (out_exited && (errno == ENOENT || errno == ESRCH))
+            *out_exited = true;
+        return false;
+    }
+
+    size_t total = 0;
+    while (total + 1 < buf_size) {
+        const ssize_t n = read(fd, buf + total, buf_size - 1 - total);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        total += static_cast<size_t>(n);
+    }
+    close(fd);
+    while (total > 0 && (buf[total - 1] == '\n' || buf[total - 1] == '\r' || buf[total - 1] == ' '))
+        --total;
+    buf[total] = '\0';
+    return true;
+}
+
+bool is_cpuset_attached(int32_t pid, const std::string &pkg, bool *out_exited) {
+    char buf[256];
+    if (!read_proc_leaf(pid, "cpuset", buf, sizeof(buf), out_exited))
+        return false;
+    const std::string expected = "/zygisk_throttler/" + pkg;
+    return expected == buf;
+}
+
+bool is_cpu_cgroup_attached(int32_t pid, const std::string &pkg, bool *out_exited) {
+    char buf[1024];
+    if (!read_proc_leaf(pid, "cgroup", buf, sizeof(buf), out_exited))
+        return false;
+    const std::string expected = "/zygisk_throttler/" + pkg;
+    return strstr(buf, expected.c_str()) != nullptr;
+}
+
 } // namespace
 
 CompanionManager &CompanionManager::instance() {
@@ -71,6 +123,17 @@ CompanionManager &CompanionManager::instance() {
 CompanionManager::CompanionManager() {
     subsystems_.push_back(std::make_unique<CgroupSubsystem>());
     subsystems_.push_back(std::make_unique<CpusetSubsystem>());
+}
+
+CompanionManager::~CompanionManager() {
+    {
+        std::lock_guard<std::mutex> lock(reconciler_mutex_);
+        stop_reconciler_ = true;
+    }
+    reconciler_cv_.notify_all();
+    if (reconciler_thread_.joinable()) {
+        reconciler_thread_.join();
+    }
 }
 
 bool CompanionManager::init() {
@@ -162,10 +225,16 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
 
         // apply authoritative root cgroup/cpuset rules in the same round-trip
         if (resp.should_throttle != 0 && req.pid > 0) {
-            for (auto &sub : subsystems_) {
-                if (!sub->apply_to_process(req.pid, cfg)) {
-                    LOGW("subsystem %s failed for pid %d (%s)", sub->name(), req.pid, req.package_name);
+            {
+                std::lock_guard<std::mutex> lock(subsystems_mutex_);
+                for (auto &sub : subsystems_) {
+                    if (!sub->apply_to_process(req.pid, cfg)) {
+                        LOGW("subsystem %s failed for pid %d (%s)", sub->name(), req.pid, req.package_name);
+                    }
                 }
+            }
+            if (cfg.affinity.enabled || cfg.cpu_quota.enabled) {
+                track_process(req.pid, cfg.package_name);
             }
         }
 
@@ -230,11 +299,17 @@ void CompanionManager::handle_apply_root(int fd, const IpcHeader &hdr) {
     LOGI("applying root constraints to pid %d (%s)", req.pid, req.package_name);
 
     bool all_ok = true;
-    for (auto &sub : subsystems_) {
-        if (!sub->apply_to_process(req.pid, cfg)) {
-            LOGW("subsystem %s failed for pid %d", sub->name(), req.pid);
-            all_ok = false;
+    {
+        std::lock_guard<std::mutex> lock(subsystems_mutex_);
+        for (auto &sub : subsystems_) {
+            if (!sub->apply_to_process(req.pid, cfg)) {
+                LOGW("subsystem %s failed for pid %d", sub->name(), req.pid);
+                all_ok = false;
+            }
         }
+    }
+    if (cfg.affinity.enabled || cfg.cpu_quota.enabled) {
+        track_process(req.pid, cfg.package_name);
     }
 
     resp.success = all_ok ? 1 : 0;
@@ -270,6 +345,101 @@ void CompanionManager::handle_connection(int fd) {
     default:
         LOGW("unknown IPC command: %u", hdr.command);
         break;
+    }
+}
+
+void CompanionManager::track_process(int32_t pid, const std::string &package_name) {
+    if (pid <= 0 || package_name.empty())
+        return;
+
+    std::call_once(reconciler_start_flag_, [this]() {
+        reconciler_thread_ = std::thread(&CompanionManager::reconcile_loop, this);
+    });
+
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(reconciler_mutex_);
+        auto it = std::find_if(tracked_processes_.begin(), tracked_processes_.end(),
+                               [pid](const TrackedProcess &p) { return p.pid == pid; });
+        if (it != tracked_processes_.end()) {
+            it->package_name = package_name;
+            it->registered_at = now;
+        } else {
+            tracked_processes_.push_back({ pid, package_name, now });
+        }
+    }
+    reconciler_cv_.notify_one();
+}
+
+void CompanionManager::reconcile_loop() {
+    while (true) {
+        std::vector<TrackedProcess> snapshot;
+        {
+            std::unique_lock<std::mutex> lock(reconciler_mutex_);
+            reconciler_cv_.wait(lock, [this]() {
+                return stop_reconciler_ || !tracked_processes_.empty();
+            });
+            if (stop_reconciler_)
+                return;
+            snapshot = tracked_processes_;
+        }
+
+        ConfigManager::instance().load_from_file();
+        const auto now = std::chrono::steady_clock::now();
+        bool fast_poll = false;
+        std::vector<int32_t> stale_pids;
+
+        for (const auto &proc : snapshot) {
+            if (now - proc.registered_at < std::chrono::seconds(5))
+                fast_poll = true;
+
+            auto app_cfg_opt = ConfigManager::instance().find_app_config(proc.package_name);
+            if (!app_cfg_opt.has_value()) {
+                stale_pids.push_back(proc.pid);
+                continue;
+            }
+            const AppConfig &cfg = app_cfg_opt.value();
+            if (!cfg.affinity.enabled && !cfg.cpu_quota.enabled) {
+                stale_pids.push_back(proc.pid);
+                continue;
+            }
+
+            bool exited = false;
+            const bool cpuset_drifted = cfg.affinity.enabled && !is_cpuset_attached(proc.pid, cfg.package_name, &exited);
+            if (exited) {
+                stale_pids.push_back(proc.pid);
+                continue;
+            }
+            const bool cgroup_drifted = cfg.cpu_quota.enabled && !is_cpu_cgroup_attached(proc.pid, cfg.package_name, &exited);
+            if (exited) {
+                stale_pids.push_back(proc.pid);
+                continue;
+            }
+
+            if (cpuset_drifted || cgroup_drifted) {
+                std::lock_guard<std::mutex> lock(subsystems_mutex_);
+                for (auto &sub : subsystems_) {
+                    sub->apply_to_process(proc.pid, cfg);
+                }
+                LOGI("reconciled drifted cgroup/cpuset for pid %d (%s)", proc.pid, cfg.package_name.c_str());
+            }
+        }
+
+        if (!stale_pids.empty()) {
+            std::lock_guard<std::mutex> lock(reconciler_mutex_);
+            tracked_processes_.erase(
+                std::remove_if(tracked_processes_.begin(), tracked_processes_.end(),
+                               [&stale_pids](const TrackedProcess &p) {
+                                   return std::find(stale_pids.begin(), stale_pids.end(), p.pid) != stale_pids.end();
+                               }),
+                tracked_processes_.end());
+        }
+
+        const auto wait_ms = fast_poll ? std::chrono::milliseconds(250) : std::chrono::milliseconds(1000);
+        std::unique_lock<std::mutex> lock(reconciler_mutex_);
+        reconciler_cv_.wait_for(lock, wait_ms, [this]() { return stop_reconciler_; });
+        if (stop_reconciler_)
+            return;
     }
 }
 
