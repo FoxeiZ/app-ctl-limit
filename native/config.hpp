@@ -40,6 +40,7 @@ public:
     bool save_to_file(const std::string &path = DEFAULT_CONFIG_PATH);
 
     std::optional<AppConfig> find_app_config(const std::string &package_name);
+    std::optional<AppConfig> find_app_config_with_fallback(const std::string &process_name);
     void set_app_config(const AppConfig &app_cfg);
     bool remove_app_config(const std::string &package_name);
 

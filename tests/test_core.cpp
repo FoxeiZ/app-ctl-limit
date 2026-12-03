@@ -578,6 +578,51 @@ void test_proc_cgroup_attachment_matching() {
     EXPECT_TRUE(!is_cpu_cgroup_content_attached(nullptr, pkg));
 }
 
+void test_config_subprocess_fallback() {
+    auto &cfg_mgr = ConfigManager::instance();
+    const std::string base_pkg = "com.throttler.probe.test_fallback";
+    const std::string sub_pkg = base_pkg + ":sub";
+    const std::string worker_pkg = base_pkg + ":worker";
+
+    cfg_mgr.remove_app_config(base_pkg);
+    cfg_mgr.remove_app_config(sub_pkg);
+
+    AppConfig base_cfg;
+    base_cfg.package_name = base_pkg;
+    base_cfg.fps_limit.enabled = true;
+    base_cfg.fps_limit.target_fps = 30;
+    cfg_mgr.set_app_config(base_cfg);
+
+    // subprocess falls back to base package when no explicit :sub entry exists
+    auto fallback = cfg_mgr.find_app_config_with_fallback(sub_pkg);
+    EXPECT_TRUE(fallback.has_value());
+    EXPECT_EQ(fallback->package_name, base_pkg);
+    EXPECT_EQ(fallback->fps_limit.target_fps, 30u);
+
+    // explicit :sub entry overrides the base package config
+    AppConfig sub_cfg;
+    sub_cfg.package_name = sub_pkg;
+    sub_cfg.fps_limit.enabled = true;
+    sub_cfg.fps_limit.target_fps = 20;
+    cfg_mgr.set_app_config(sub_cfg);
+
+    auto exact_sub = cfg_mgr.find_app_config_with_fallback(sub_pkg);
+    EXPECT_TRUE(exact_sub.has_value());
+    EXPECT_EQ(exact_sub->package_name, sub_pkg);
+    EXPECT_EQ(exact_sub->fps_limit.target_fps, 20u);
+
+    // sibling subprocess still uses base fallback
+    auto sibling = cfg_mgr.find_app_config_with_fallback(worker_pkg);
+    EXPECT_TRUE(sibling.has_value());
+    EXPECT_EQ(sibling->package_name, base_pkg);
+
+    // unconfigured package returns nullopt
+    EXPECT_TRUE(!cfg_mgr.find_app_config_with_fallback("com.other.unconfigured:sub").has_value());
+
+    cfg_mgr.remove_app_config(base_pkg);
+    cfg_mgr.remove_app_config(sub_pkg);
+}
+
 } // namespace
 
 int main() {
@@ -592,6 +637,7 @@ int main() {
     test_resolution_math();
     test_cgroup_and_cpuset_subsystems();
     test_proc_cgroup_attachment_matching();
+    test_config_subprocess_fallback();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test check(s) failed\n";

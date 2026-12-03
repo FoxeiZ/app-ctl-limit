@@ -175,7 +175,7 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
     // check config on disk
     ConfigManager::instance().load_from_file();
 
-    auto app_cfg_opt = ConfigManager::instance().find_app_config(req.package_name);
+    auto app_cfg_opt = ConfigManager::instance().find_app_config_with_fallback(req.package_name);
 
     IpcCheckAppResp resp { };
     if (app_cfg_opt.has_value()) {
@@ -249,8 +249,15 @@ void CompanionManager::handle_check_app(int fd, const IpcHeader &hdr) {
         if (needs_shadowhook)
             ensure_shadowhook_helper(req.package_name, req.uid, req.pid);
 
-        LOGI("matched target app %s: fps=%u, cores=%s, quota=%u, overlay=%d, gpu_spoof=%d, res_scale=%.2f, tex_ds=%u",
-             req.package_name, resp.target_fps, resp.affinity_cores, resp.quota_us, resp.overlay_enabled,
+        const char *cores_log = (resp.affinity_enabled && resp.affinity_cores[0] != '\0') ? resp.affinity_cores : "off";
+        char quota_log[24];
+        if (resp.cgroup_enabled) {
+            snprintf(quota_log, sizeof(quota_log), "%u", resp.quota_us);
+        } else {
+            snprintf(quota_log, sizeof(quota_log), "off");
+        }
+        LOGI("matched target app %s: fps=%u, cores=%s, quota=%s, overlay=%d, gpu_spoof=%d, res_scale=%.2f, tex_ds=%u",
+             req.package_name, resp.target_fps, cores_log, quota_log, resp.overlay_enabled,
              resp.gpu_spoof_enabled, resp.resolution_scale, resp.texture_downscale_factor);
     } else {
         resp.should_throttle = 0;
@@ -288,7 +295,7 @@ void CompanionManager::handle_apply_root(int fd, const IpcHeader &hdr) {
 
     // use authoritative config from disk instead of trusting client-supplied quota/cpuset values
     ConfigManager::instance().load_from_file();
-    auto app_cfg_opt = ConfigManager::instance().find_app_config(req.package_name);
+    auto app_cfg_opt = ConfigManager::instance().find_app_config_with_fallback(req.package_name);
     if (!app_cfg_opt.has_value()) {
         LOGW("CMD_APPLY_ROOT for unconfigured package: %s", req.package_name);
         resp.success = 0;

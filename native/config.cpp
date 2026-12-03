@@ -693,6 +693,22 @@ std::optional<AppConfig> ConfigManager::find_app_config(const std::string &packa
     return std::nullopt;
 }
 
+std::optional<AppConfig> ConfigManager::find_app_config_with_fallback(const std::string &process_name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = config_.apps.find(process_name);
+    if (it != config_.apps.end()) {
+        return it->second;
+    }
+    const std::string base_pkg = base_package_name(process_name.c_str());
+    if (!base_pkg.empty() && base_pkg != process_name) {
+        auto base_it = config_.apps.find(base_pkg);
+        if (base_it != config_.apps.end()) {
+            return base_it->second;
+        }
+    }
+    return std::nullopt;
+}
+
 void ConfigManager::set_app_config(const AppConfig &app_cfg) {
     std::lock_guard<std::mutex> lock(mutex_);
     config_.apps[app_cfg.package_name] = app_cfg;
