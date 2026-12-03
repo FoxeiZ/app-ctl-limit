@@ -5,6 +5,7 @@
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <android/api-level.h>
 #include <android/log.h>
 #include <atomic>
 #include <cstring>
@@ -318,10 +319,13 @@ void hook_surface_symbols() {
                     reinterpret_cast<void *>(hooked_Surface_queueBuffer),
                     reinterpret_cast<void **>(&orig_Surface_queueBuffer));
 
-    reg.hook_symbol("libgui.so",
-                    "_ZN7android19BufferQueueProducer11queueBufferEiRKNS_22IGraphicBufferProducer16QueueBufferInputEPNS1_17QueueBufferOutputE",
-                    reinterpret_cast<void *>(hooked_BufferQueueProducer_queueBuffer),
-                    reinterpret_cast<void **>(&orig_BufferQueueProducer_queueBuffer));
+    if (android_get_device_api_level() < 31) {
+        reg.hook_symbol("libgui.so",
+                        "_ZN7android19BufferQueueProducer11queueBufferEiRKNS_22IGraphicBufferProducer16QueueBufferInputEPNS1_17QueueBufferOutputE",
+                        reinterpret_cast<void *>(hooked_BufferQueueProducer_queueBuffer),
+                        reinterpret_cast<void **>(&orig_BufferQueueProducer_queueBuffer),
+                        false);
+    }
 
     reg.hook_symbol("libnativewindow.so", "ANativeWindow_queueBuffer",
                     reinterpret_cast<void *>(hooked_ANativeWindow_queueBuffer),

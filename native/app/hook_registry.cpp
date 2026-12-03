@@ -148,7 +148,8 @@ void HookRegistry::init_shadowhook() {
     });
 }
 
-bool HookRegistry::hook_symbol(const char *lib_name, const char *sym_name, void *proxy, void **orig_out) {
+bool HookRegistry::hook_symbol(const char *lib_name, const char *sym_name, void *proxy, void **orig_out,
+                               bool warn_on_fail) {
     if (!lib_name || !sym_name || !proxy || !orig_out)
         return false;
 
@@ -173,8 +174,13 @@ bool HookRegistry::hook_symbol(const char *lib_name, const char *sym_name, void 
                 LOGD("hooked addr %s:%s at %p", lib_name, sym_name, sym_addr);
                 return true;
             }
-            LOGW("hook_sym_addr %s:%s failed: err %d (%s)",
-                 lib_name, sym_name, err, shadowhook_to_errmsg(err));
+            if (warn_on_fail) {
+                LOGW("hook_sym_addr %s:%s failed: err %d (%s)",
+                     lib_name, sym_name, err, shadowhook_to_errmsg(err));
+            } else {
+                LOGD("hook_sym_addr %s:%s skipped: err %d (%s)",
+                     lib_name, sym_name, err, shadowhook_to_errmsg(err));
+            }
         }
     }
 
@@ -191,7 +197,11 @@ bool HookRegistry::hook_symbol(const char *lib_name, const char *sym_name, void 
         LOGD("hooked sym %s -> status %d (%s)", key.c_str(), err, shadowhook_to_errmsg(err));
         return true;
     }
-    LOGW("hook_sym_name %s failed: err %d (%s)", key.c_str(), err, shadowhook_to_errmsg(err));
+    if (warn_on_fail) {
+        LOGW("hook_sym_name %s failed: err %d (%s)", key.c_str(), err, shadowhook_to_errmsg(err));
+    } else {
+        LOGD("hook_sym_name %s skipped: err %d (%s)", key.c_str(), err, shadowhook_to_errmsg(err));
+    }
     return false;
 }
 
