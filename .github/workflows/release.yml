@@ -51,8 +51,6 @@ jobs:
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             IS_PRERELEASE="$INPUT_PRERELEASE"
-          elif echo "$TAG_NAME" | grep -q "-"; then
-            IS_PRERELEASE="true"
           else
             IS_PRERELEASE="false"
           fi

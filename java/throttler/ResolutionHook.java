@@ -123,7 +123,8 @@ public class ResolutionHook {
             }
 
             float[] computedScale = new float[]{ scale, scale };
-            int count = applyScaleToSurfaceViews(decor, scaleSurfaces, scaleTouch, scale, fixedWidth, fixedHeight, computedScale);
+            long[] bestArea = new long[]{ 0L };
+            int count = applyScaleToSurfaceViews(decor, scaleSurfaces, scaleTouch, scale, fixedWidth, fixedHeight, computedScale, bestArea);
             if (count > 0 || state.proxyCallback != null) {
                 installOrUpdateTouchHook(activity, scaleTouch, count > 0, computedScale[0], computedScale[1]);
             }
@@ -139,8 +140,25 @@ public class ResolutionHook {
         }
     }
 
+    private static void updateBestTouchScale(int w, int h, int targetW, int targetH, boolean isTouchScaling,
+                                             float[] outScaleXY, long[] bestArea) {
+        long area = (w > 0 && h > 0) ? (long) w * (long) h : 0L;
+        if (area < bestArea[0]) {
+            return;
+        }
+        bestArea[0] = area;
+        if (isTouchScaling && w > 0 && h > 0) {
+            outScaleXY[0] = (float) targetW / (float) w;
+            outScaleXY[1] = (float) targetH / (float) h;
+        } else {
+            outScaleXY[0] = 1.0f;
+            outScaleXY[1] = 1.0f;
+        }
+    }
+
     private static int applyScaleToSurfaceViews(ViewGroup group, boolean scaleSurfaces, boolean scaleTouch,
-                                                float scale, int fixedWidth, int fixedHeight, float[] outScaleXY) {
+                                                float scale, int fixedWidth, int fixedHeight,
+                                                float[] outScaleXY, long[] bestArea) {
         if (group == null) {
             return 0;
         }
@@ -172,13 +190,7 @@ public class ResolutionHook {
                         sv.getHolder().setSizeFromLayout();
                     }
 
-                    if (isTouchScaling && w > 0 && h > 0) {
-                        outScaleXY[0] = (float) targetW / (float) w;
-                        outScaleXY[1] = (float) targetH / (float) h;
-                    } else {
-                        outScaleXY[0] = 1.0f;
-                        outScaleXY[1] = 1.0f;
-                    }
+                    updateBestTouchScale(w, h, targetW, targetH, isTouchScaling, outScaleXY, bestArea);
                 } catch (Throwable t) {
                     Log.w(TAG, "failed to update SurfaceView resolution", t);
                 }
@@ -203,20 +215,14 @@ public class ResolutionHook {
                         } else if (!scaleSurfaces) {
                             st.setDefaultBufferSize(w, h);
                         }
-                        if (isTouchScaling && w > 0 && h > 0) {
-                            outScaleXY[0] = (float) targetW / (float) w;
-                            outScaleXY[1] = (float) targetH / (float) h;
-                        } else {
-                            outScaleXY[0] = 1.0f;
-                            outScaleXY[1] = 1.0f;
-                        }
+                        updateBestTouchScale(w, h, targetW, targetH, isTouchScaling, outScaleXY, bestArea);
                         count++;
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "failed to update TextureView resolution", t);
                 }
             } else if (child instanceof ViewGroup) {
-                count += applyScaleToSurfaceViews((ViewGroup) child, scaleSurfaces, scaleTouch, scale, fixedWidth, fixedHeight, outScaleXY);
+                count += applyScaleToSurfaceViews((ViewGroup) child, scaleSurfaces, scaleTouch, scale, fixedWidth, fixedHeight, outScaleXY, bestArea);
             }
         }
         return count;
