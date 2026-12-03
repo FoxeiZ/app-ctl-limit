@@ -735,8 +735,33 @@ bool ResolutionController::is_target_dimension_approx(int32_t w, int32_t h, int3
     return std::abs(w - scaled_w_) <= tolerance && std::abs(h - scaled_h_) <= tolerance;
 }
 
-bool ResolutionController::resolve_expanded_dimensions(int32_t w, int32_t h, int32_t &out_orig_w, int32_t &out_orig_h) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+bool ResolutionController::get_window_base_dims_locked(ANativeWindow *window, int32_t &out_w, int32_t &out_h) const {
+    if (!window)
+        return false;
+    for (const auto &entry : window_base_dims_) {
+        if (entry.window == window) {
+            out_w = entry.orig_w;
+            out_h = entry.orig_h;
+            return entry.orig_w > 0 && entry.orig_h > 0;
+        }
+    }
+    return false;
+}
+
+void ResolutionController::record_window_base_dims_locked(ANativeWindow *window, int32_t w, int32_t h) {
+    if (!window || w <= 0 || h <= 0)
+        return;
+    for (const auto &entry : window_base_dims_) {
+        if (entry.window == window)
+            return;
+    }
+    if (window_base_dims_.size() >= 8) {
+        window_base_dims_.erase(window_base_dims_.begin());
+    }
+    window_base_dims_.push_back({ window, w, h });
+}
+
+bool ResolutionController::resolve_expanded_dimensions_locked(int32_t w, int32_t h, int32_t &out_orig_w, int32_t &out_orig_h) const {
     if (scaled_w_ > 0 && scaled_h_ > 0 && orig_w_ > 0 && orig_h_ > 0 &&
         std::abs(w - scaled_w_) <= 2 && std::abs(h - scaled_h_) <= 2) {
         out_orig_w = orig_w_;
@@ -751,6 +776,11 @@ bool ResolutionController::resolve_expanded_dimensions(int32_t w, int32_t h, int
         }
     }
     return false;
+}
+
+bool ResolutionController::resolve_expanded_dimensions(int32_t w, int32_t h, int32_t &out_orig_w, int32_t &out_orig_h) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return resolve_expanded_dimensions_locked(w, h, out_orig_w, out_orig_h);
 }
 
 void ResolutionController::filter_surface_query(int32_t attribute, int32_t *value) {
@@ -774,22 +804,44 @@ void ResolutionController::apply_buffer_geometry(ANativeWindow *window, int32_t 
     if (!window)
         return;
     ensure_runtime_helpers();
+    bool log_info = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (window != last_logged_win_ || w != last_logged_w_ || h != last_logged_h_) {
+            last_logged_win_ = window;
+            last_logged_w_ = w;
+            last_logged_h_ = h;
+            log_info = true;
+        }
+    }
+    const char *variant = nullptr;
+    int res = 0;
     if (orig_nw_setBuffersGeometry) {
-        int res = orig_nw_setBuffersGeometry(window, w, h, format);
-        LOGI("ANativeWindow_setBuffersGeometry (nw) on %p: %dx%d (format=%d, res=%d)",
-             window, w, h, format, res);
+        res = orig_nw_setBuffersGeometry(window, w, h, format);
+        variant = "nw";
     } else if (orig_android_setBuffersGeometry) {
-        int res = orig_android_setBuffersGeometry(window, w, h, format);
-        LOGI("ANativeWindow_setBuffersGeometry (android) on %p: %dx%d (format=%d, res=%d)",
-             window, w, h, format, res);
+        res = orig_android_setBuffersGeometry(window, w, h, format);
+        variant = "android";
     } else if (auto fn = s_helper_setBuffersGeometry.load(std::memory_order_acquire)) {
-        int res = fn(window, w, h, format);
-        LOGI("ANativeWindow_setBuffersGeometry (fallback) on %p: %dx%d (format=%d, res=%d)",
-             window, w, h, format, res);
+        res = fn(window, w, h, format);
+        variant = "fallback";
+    }
+    if (variant) {
+        if (log_info) {
+            LOGI("ANativeWindow_setBuffersGeometry (%s) on %p: %dx%d (format=%d, res=%d)",
+                 variant, window, w, h, format, res);
+        } else {
+            LOGD("ANativeWindow_setBuffersGeometry (%s) on %p: %dx%d (format=%d, res=%d)",
+                 variant, window, w, h, format, res);
+        }
     }
     if (auto set_scale_fn = s_surface_setScalingMode.load(std::memory_order_acquire)) {
         int scale_res = set_scale_fn(window, 1);
-        LOGI("Surface::setScalingMode(SCALE_TO_WINDOW) on %p: res=%d", window, scale_res);
+        if (log_info) {
+            LOGI("Surface::setScalingMode(SCALE_TO_WINDOW) on %p: res=%d", window, scale_res);
+        } else {
+            LOGD("Surface::setScalingMode(SCALE_TO_WINDOW) on %p: res=%d", window, scale_res);
+        }
     }
 }
 
@@ -822,25 +874,52 @@ void ResolutionController::on_native_window_acquired(ANativeWindow *window) {
             active_window_ = window;
         }
 
-        if (query_w > 0 && query_h > 0 && orig_w_ == 0) {
-            orig_w_ = query_w;
-            orig_h_ = query_h;
-            format_ = query_fmt;
-            record_surface_pair_locked(query_w, query_h);
+        int32_t win_orig_w = 0;
+        int32_t win_orig_h = 0;
+        if (!get_window_base_dims_locked(window, win_orig_w, win_orig_h) && query_w > 0 && query_h > 0) {
+            int32_t expanded_w = 0;
+            int32_t expanded_h = 0;
+            if (resolve_expanded_dimensions_locked(query_w, query_h, expanded_w, expanded_h)) {
+                win_orig_w = expanded_w;
+                win_orig_h = expanded_h;
+            } else {
+                win_orig_w = query_w;
+                win_orig_h = query_h;
+            }
+            record_window_base_dims_locked(window, win_orig_w, win_orig_h);
+            record_surface_pair_locked(win_orig_w, win_orig_h);
+            if (orig_w_ == 0) {
+                orig_w_ = win_orig_w;
+                orig_h_ = win_orig_h;
+                format_ = query_fmt;
+            } else if (format_ == 0 && query_fmt != 0) {
+                format_ = query_fmt;
+            }
             LOGI("native window acquired: %p, base dimensions %dx%d, format=%d",
-                 window, orig_w_, orig_h_, format_);
+                 window, win_orig_w, win_orig_h, query_fmt);
+        } else if (format_ == 0 && query_fmt != 0) {
+            format_ = query_fmt;
         }
 
-        if (config_.enabled && (orig_w_ > 0 || query_w > 0)) {
-            int32_t base_w = (orig_w_ > 0) ? orig_w_ : query_w;
-            int32_t base_h = (orig_h_ > 0) ? orig_h_ : query_h;
+        int32_t base_w = (win_orig_w > 0) ? win_orig_w : ((orig_w_ > 0) ? orig_w_ : query_w);
+        int32_t base_h = (win_orig_h > 0) ? win_orig_h : ((orig_h_ > 0) ? orig_h_ : query_h);
+        if (config_.enabled && base_w > 0 && base_h > 0) {
             target_w = get_scaled_width_locked(base_w);
             target_h = get_scaled_height_locked(base_h);
             scaled_w_ = target_w;
             scaled_h_ = target_h;
-            apply_fmt = format_;
+            apply_fmt = (query_fmt != 0) ? query_fmt : format_;
             if (config_.mode == ResolutionMode::AUTO || config_.mode == ResolutionMode::BUFFER) {
-                should_apply = true;
+                const bool already_applied = (window == last_applied_win_ &&
+                                              last_applied_w_ == target_w &&
+                                              last_applied_h_ == target_h &&
+                                              (query_w <= 0 || (query_w == target_w && query_h == target_h)));
+                should_apply = !already_applied;
+                if (should_apply) {
+                    last_applied_win_ = window;
+                    last_applied_w_ = target_w;
+                    last_applied_h_ = target_h;
+                }
             }
         }
         sync_atomics_locked();
@@ -901,13 +980,20 @@ void ResolutionController::reload_config_from_file() {
             res_dirty_.store(true, std::memory_order_release);
         }
 
-        if (orig_w_ > 0 && orig_h_ > 0) {
+        int32_t active_orig_w = 0;
+        int32_t active_orig_h = 0;
+        if (!get_window_base_dims_locked(active_window_, active_orig_w, active_orig_h)) {
+            active_orig_w = orig_w_;
+            active_orig_h = orig_h_;
+        }
+
+        if (active_orig_w > 0 && active_orig_h > 0) {
             // recompute cached scaled sizes for any tracked cutout/secondary surfaces
             for (const auto &pair : surface_pairs_) {
                 record_surface_pair_locked(pair.orig_w, pair.orig_h);
             }
-            int32_t target_w = get_scaled_width_locked(orig_w_);
-            int32_t target_h = get_scaled_height_locked(orig_h_);
+            int32_t target_w = get_scaled_width_locked(active_orig_w);
+            int32_t target_h = get_scaled_height_locked(active_orig_h);
             scaled_w_ = target_w;
             scaled_h_ = target_h;
             apply_fmt = format_;
@@ -919,10 +1005,15 @@ void ResolutionController::reload_config_from_file() {
                     win_to_update = active_window_;
                 } else if (prev_mode != ResolutionMode::VIEWPORT) {
                     // restore full swapchain size when switching live into viewport mode
-                    win_target_w = orig_w_;
-                    win_target_h = orig_h_;
+                    win_target_w = active_orig_w;
+                    win_target_h = active_orig_h;
                     acquire_window_ref(active_window_);
                     win_to_update = active_window_;
+                }
+                if (win_to_update) {
+                    last_applied_win_ = active_window_;
+                    last_applied_w_ = win_target_w;
+                    last_applied_h_ = win_target_h;
                 }
             }
         }

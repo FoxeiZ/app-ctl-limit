@@ -74,7 +74,19 @@ private:
     ResolutionConfig config_;
     std::string package_name_;
 
+    struct WindowBaseDims {
+        ANativeWindow *window = nullptr;
+        int32_t orig_w = 0;
+        int32_t orig_h = 0;
+    };
+
     ANativeWindow *active_window_ = nullptr;
+    ANativeWindow *last_applied_win_ = nullptr;
+    int32_t last_applied_w_ = 0;
+    int32_t last_applied_h_ = 0;
+    ANativeWindow *last_logged_win_ = nullptr;
+    int32_t last_logged_w_ = 0;
+    int32_t last_logged_h_ = 0;
     std::atomic<bool> res_dirty_ { false };
     int32_t orig_w_ = 0;
     int32_t orig_h_ = 0;
@@ -82,6 +94,7 @@ private:
     int32_t scaled_w_ = 0;
     int32_t scaled_h_ = 0;
     std::vector<SurfaceDimPair> surface_pairs_;
+    std::vector<WindowBaseDims> window_base_dims_;
 
     jclass hook_class_ = nullptr;
     jmethodID apply_resolution_mid_ = nullptr;
@@ -89,6 +102,9 @@ private:
 
     void sync_atomics_locked();
     void record_surface_pair_locked(int32_t w, int32_t h);
+    bool get_window_base_dims_locked(ANativeWindow *window, int32_t &out_w, int32_t &out_h) const;
+    void record_window_base_dims_locked(ANativeWindow *window, int32_t w, int32_t h);
+    bool resolve_expanded_dimensions_locked(int32_t w, int32_t h, int32_t &out_orig_w, int32_t &out_orig_h) const;
     int32_t compute_scaled_dim_locked(int32_t queried, int32_t orig_dim, int32_t scaled_dim, int32_t fixed_dim) const;
     int32_t get_scaled_width_locked(int32_t base_width) const;
     int32_t get_scaled_height_locked(int32_t base_height) const;
